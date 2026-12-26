@@ -1,0 +1,126 @@
+# relay
+
+Daemonless multi-agent messaging hub, stdio MCP server, versioned `SKILL.md` manager, GitHub Releases self-updater, and Phosphor CRT dithered TUI dashboard for coordinating the **Top 25 AI coding harnesses**.
+
+## Install
+
+### Prebuilt Binary (GitHub Releases)
+```sh
+curl -fsSL https://raw.githubusercontent.com/icyberon/relay/main/scripts/install.sh | sh
+```
+Environment overrides: `RELAY_REPO=owner/repo`, `RELAY_VERSION=v0.1.0`, `RELAY_INSTALL_DIR=~/.local/bin`, `RELAY_SKIP_SKILLS=1`.
+
+### Install via `go install`
+```bash
+go install github.com/icyberon/relay/cmd/relay@latest
+```
+
+### Build From Source
+```bash
+git clone https://github.com/icyberon/relay.git
+cd relay
+make install    # builds bin/relay, installs to ~/.local/bin/relay, refreshes skills
+```
+
+## Updating `relay` & Skills
+
+```bash
+relay update --check                 # check GitHub Releases without modifying anything
+relay update                         # download, SHA-256 verify, atomically replace binary, refresh installed skills
+relay update --repo owner/repo       # override GitHub repo (or set RELAY_REPO)
+relay update --no-skills             # update binary only
+
+relay skills status                  # inspect installed/outdated/not-installed SKILL.md across all 25 harnesses
+relay skills install --target detected
+relay skills install --target all
+relay skills install --target claude,pi,grok,meta
+relay skills update                  # update all currently installed SKILL.md files
+relay skills update --include-detected
+```
+
+## Publishing a Release (GitHub Actions)
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+[release.yml](.github/workflows/release.yml) cross-compiles static (`CGO_ENABLED=0`) archives for `darwin/arm64`, `darwin/amd64`, `linux/arm64`, and `linux/amd64`, emits `checksums.txt`, and publishes a GitHub Release automatically. Run `make snapshot` to build the same artifacts locally into `dist/`.
+
+## Supported Harnesses (Top 25)
+
+| ID | Harness | Badge | Aliases | Wait Mode | Global Skill Path |
+|---|---|---|---|---|---|
+| `claude` | Claude Code | `CLD` | `claude-code`, `claudecode` | `bg-exit` | `~/.claude/skills/relay/SKILL.md` |
+| `codex` | OpenAI Codex CLI | `CDX` | `codex-cli`, `openai-codex` | `fg-hook` | `~/.codex/skills/relay/SKILL.md` |
+| `antigravity` | Antigravity | `AGY` | `agy`, `universal` | `bg-exit` | `~/.agents/skills/relay/SKILL.md` |
+| `cursor` | Cursor | `CUR` | `cursor-ide` | `fg-mcp` | `~/.cursor/skills/relay/SKILL.md` |
+| `windsurf` | Windsurf | `WDS` | `cascade`, `codeium` | `fg-mcp` | `~/.windsurf/skills/relay/SKILL.md` |
+| `opencode` | OpenCode | `OPN` | `open-code` | `fg-mcp` | `~/.config/opencode/skills/relay/SKILL.md` |
+| `gemini` | Gemini CLI | `GEM` | `gemini-cli` | `fg-mcp` | `~/.gemini/skills/relay/SKILL.md` |
+| `pi` | Pi Coding Agent | `PIA` | `pi-agent`, `pi-coding-agent` | `bg-exit` | `~/.pi/agent/skills/relay/SKILL.md` |
+| `grok` | Grok CLI | `GRK` | `grok-cli`, `grok-build`, `xai` | `fg-mcp` | `~/.grok/skills/relay/SKILL.md` |
+| `meta` | Meta / Llama Agent | `MTA` | `meta-code`, `llama`, `llama-cli`, `devmate` | `fg-mcp` | `~/.meta/skills/relay/SKILL.md` |
+| `cline` | Cline | `CLN` | — | `fg-mcp` | `~/.cline/skills/relay/SKILL.md` |
+| `roo` | Roo Code | `ROO` | `roo-code`, `roocode` | `fg-mcp` | `~/.roo/skills/relay/SKILL.md` |
+| `copilot` | GitHub Copilot | `COP` | `github-copilot`, `gh-copilot` | `fg-mcp` | `~/.copilot/skills/relay/SKILL.md` |
+| `amp` | Amp | `AMP` | `sourcegraph-amp` | `fg-mcp` | `~/.config/agents/skills/relay/SKILL.md` |
+| `kiro` | Kiro CLI | `KIR` | `kiro-cli` | `fg-mcp` | `~/.kiro/skills/relay/SKILL.md` |
+| `goose` | Goose | `GOS` | `block-goose` | `fg-mcp` | `~/.config/goose/skills/relay/SKILL.md` |
+| `droid` | Factory Droid | `DRD` | `factory`, `factory-droid` | `fg-mcp` | `~/.factory/skills/relay/SKILL.md` |
+| `kilo` | Kilo Code | `KLO` | `kilocode`, `kilo-code` | `fg-mcp` | `~/.kilocode/skills/relay/SKILL.md` |
+| `trae` | Trae | `TRA` | `trae-ide` | `fg-mcp` | `~/.trae/skills/relay/SKILL.md` |
+| `qwen` | Qwen Code | `QWN` | `qwen-code` | `fg-mcp` | `~/.qwen/skills/relay/SKILL.md` |
+| `crush` | Crush | `CRS` | `charm-crush` | `fg-mcp` | `~/.config/crush/skills/relay/SKILL.md` |
+| `augment` | Augment Code | `AUG` | `augment-code`, `auggie` | `fg-mcp` | `~/.augment/skills/relay/SKILL.md` |
+| `continue` | Continue | `CNT` | `continue-dev` | `fg-mcp` | `~/.continue/skills/relay/SKILL.md` |
+| `junie` | JetBrains Junie | `JUN` | `jetbrains-junie` | `fg-mcp` | `~/.junie/skills/relay/SKILL.md` |
+| `vibe` | Mistral Vibe | `VIB` | `mistral-vibe`, `mistral` | `fg-mcp` | `~/.vibe/skills/relay/SKILL.md` |
+
+## Try the Dithered TUI Dashboard
+
+```bash
+relay watch --demo     # simulated multi-agent session
+relay watch --dir .    # live room for the current git repo
+```
+
+Controls: `i` compose as `@human` (`@agent msg` or broadcast), `tab` switch room, `↑↓`/`jk` scroll, `G` jump to live, `f` filter (`ALL` / `MSG` / `ACTION`), `enter` inspect event, `p` phosphor pulse, `q` quit.
+
+## Quickstart (CLI)
+
+```bash
+relay join --dir . --name claude --harness claude --model opus --role "backend"
+relay join --dir . --name pi     --harness pi     --model sonnet --role "refactor"
+relay wait --dir . --as claude --after 1 --timeout 10m
+relay send pi "Updated auth/jwt.go:42-98; ready for review" --dir . --from claude --kind handoff --attach auth/jwt.go
+relay send @all "Migration complete" --dir . --from claude --kind status --no-reply
+relay who --dir .
+relay inbox --dir . --as pi --peek
+relay log --dir . --last 20
+relay rooms
+```
+
+## MCP Server (`relay mcp`)
+
+```json
+{
+  "mcpServers": {
+    "relay": {
+      "command": "relay",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Tools exposed: `relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_log`.
+
+## Codex CLI `Stop` Hook
+
+```bash
+relay hook codex --dir . --as codex
+```
+
+## Storage
+
+Zero daemon, zero CGo. Rooms live under `$RELAY_STORE` (default `/tmp/relay/rooms/<room-id>/`) using `flock`-protected append-only `events.jsonl` and atomic JSON state files.

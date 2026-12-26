@@ -1,0 +1,110 @@
+package cli
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCLIEndToEnd(t *testing.T) {
+	storeDir := t.TempDir()
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, errOut := run("join", "--store", storeDir, "--room", "demo", "--name", "claude", "--harness", "claude-code", "--model", "opus", "--role", "backend")
+	if code != ExitOK {
+		t.Fatalf("join claude failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, "as=claude") || !strings.Contains(out, "[claude/opus]") {
+		t.Fatalf("unexpected join output (expected alias normalization to claude): %s", out)
+	}
+
+	code, out, errOut = run("join", "--store", storeDir, "--room", "demo", "--name", "codex", "--harness", "codex", "--model", "gpt-5")
+	if code != ExitOK {
+		t.Fatalf("join codex failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, _ = run("who", "--store", storeDir, "--room", "demo")
+	if code != ExitOK || !strings.Contains(out, "claude") || !strings.Contains(out, "codex") {
+		t.Fatalf("unexpected who output (%d): %s", code, out)
+	}
+
+	code, out, errOut = run("send", "claude", "ready", "for", "review", "--store", storeDir, "--room", "demo", "--from", "codex", "--kind", "handoff", "--no-reply")
+	if code != ExitOK {
+		t.Fatalf("send failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, _ = run("inbox", "--store", storeDir, "--room", "demo", "--as", "claude", "--peek", "--exit-if-unread")
+	if code != ExitUnread || !strings.Contains(out, "ready for review") {
+		t.Fatalf("expected exit %d with message, got %d: %s", ExitUnread, code, out)
+	}
+
+	done := make(chan struct {
+		code int
+		out  string
+	}, 1)
+	go func() {
+		c, o, _ := run("wait", "--store", storeDir, "--room", "demo", "--as", "codex", "--after", "3", "--timeout", "2s")
+		done <- struct {
+			code int
+			out  string
+		}{c, o}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	_, _, _ = run("send", "codex", "looks good", "--store", storeDir, "--room", "demo", "--from", "claude", "--kind", "answer")
+
+	res := <-done
+	if res.code != ExitOK || !strings.Contains(res.out, "looks good") {
+		t.Fatalf("unexpected wait result (%d): %s", res.code, res.out)
+	}
+
+	code, _, _ = run("wait", "--store", storeDir, "--room", "demo", "--as", "codex", "--after", "10", "--timeout", "50ms")
+	if code != ExitTimeout {
+		t.Fatalf("expected timeout exit %d, got %d", ExitTimeout, code)
+	}
+
+	code, out, _ = run("log", "--store", storeDir, "--room", "demo", "--last", "10")
+	if code != ExitOK || !strings.Contains(out, "looks good") {
+		t.Fatalf("unexpected log (%d): %s", code, out)
+	}
+	code, out, _ = run("rooms", "--store", storeDir)
+	if code != ExitOK || !strings.Contains(out, "room-demo") {
+		t.Fatalf("unexpected rooms (%d): %s", code, out)
+	}
+
+	code, out, errOut = run("install-skill", "--dry-run")
+	if code != ExitOK || !strings.Contains(out, "SKILL.md") {
+		t.Fatalf("install-skill dry-run failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("install-skill", "--target", "cursor,opencode", "--dry-run")
+	if code != ExitOK || !strings.Contains(out, "cursor") || !strings.Contains(out, "opencode") {
+		t.Fatalf("install-skill subset dry-run failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, errOut = run("harnesses", "--json")
+	if code != ExitOK || !strings.Contains(out, `"pi"`) || !strings.Contains(out, `"grok"`) || !strings.Contains(out, `"meta"`) || !strings.Contains(out, `"vibe"`) {
+		t.Fatalf("harnesses json failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, errOut = run("skills", "status", "--json")
+	if code != ExitOK || !strings.Contains(out, `"current_version"`) {
+		t.Fatalf("skills status failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("skills", "install", "--target", "pi,grok,meta", "--dry-run")
+	if code != ExitOK || !strings.Contains(out, "pi") || !strings.Contains(out, "grok") || !strings.Contains(out, "meta") {
+		t.Fatalf("skills install subset dry-run failed (%d): %s %s", code, out, errOut)
+	}
+	code, _, errOut = run("skills", "update", "--dry-run")
+	if code != ExitOK {
+		t.Fatalf("skills update dry-run failed (%d): %s", code, errOut)
+	}
+	code, out, errOut = run("version", "--json")
+	if code != ExitOK || !strings.Contains(out, `"version"`) || !strings.Contains(out, `"repo"`) {
+		t.Fatalf("version json failed (%d): %s %s", code, out, errOut)
+	}
+}

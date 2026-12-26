@@ -1,0 +1,509 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/store"
+)
+
+const (
+	defaultProtocolVersion = "2024-11-05"
+	serverName             = "relay"
+)
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type toolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type toolCallResult struct {
+	Content []contentItem `json:"content"`
+	IsError bool          `json:"isError"`
+}
+
+type contentItem struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func Serve(ctx context.Context, st *store.Store, stdin io.Reader, stdout io.Writer) error {
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var writeMu sync.Mutex
+	writeResp := func(resp rpcResponse) error {
+		resp.JSONRPC = "2.0"
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, err = stdout.Write(b)
+		return err
+	}
+
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		var req rpcRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = writeResp(rpcResponse{
+				Error: &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			})
+			continue
+		}
+
+		isNotification := len(req.ID) == 0 || string(req.ID) == "null"
+		if isNotification {
+			continue
+		}
+
+		resp := handleRequest(ctx, st, req)
+		resp.ID = req.ID
+		if err := writeResp(resp); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func handleRequest(ctx context.Context, st *store.Store, req rpcRequest) rpcResponse {
+	switch req.Method {
+	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		pv := p.ProtocolVersion
+		if pv == "" {
+			pv = defaultProtocolVersion
+		}
+		return rpcResponse{
+			Result: map[string]any{
+				"protocolVersion": pv,
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+				"serverInfo": map[string]any{
+					"name":    serverName,
+					"version": buildinfo.Version,
+				},
+			},
+		}
+	case "ping":
+		return rpcResponse{Result: map[string]any{}}
+	case "tools/list":
+		return rpcResponse{Result: map[string]any{"tools": toolDefinitions()}}
+	case "tools/call":
+		var p toolCallParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return rpcResponse{Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
+		}
+		return rpcResponse{Result: callTool(ctx, st, p.Name, p.Arguments)}
+	default:
+		return rpcResponse{Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}}
+	}
+}
+
+func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.RawMessage) toolCallResult {
+	switch name {
+	case "relay_join":
+		var a struct {
+			Room    string `json:"room"`
+			Dir     string `json:"dir"`
+			Name    string `json:"name"`
+			Harness string `json:"harness"`
+			Model   string `json:"model"`
+			Role    string `json:"role"`
+			Replace bool   `json:"replace"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		res, err := st.Join(room, store.JoinRequest{
+			Name:    a.Name,
+			Harness: a.Harness,
+			Model:   a.Model,
+			Role:    a.Role,
+			Dir:     a.Dir,
+			Replace: a.Replace,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(res)
+
+	case "relay_leave":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			As   string `json:"as"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		ev, err := st.Leave(room, a.As)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(ev)
+
+	case "relay_who":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		peers, lastSeq, err := st.Who(room)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(map[string]any{"room": room, "peers": peers, "last_seq": lastSeq})
+
+	case "relay_send":
+		var a struct {
+			Room        string   `json:"room"`
+			Dir         string   `json:"dir"`
+			From        string   `json:"from"`
+			FromHarness string   `json:"from_harness"`
+			To          string   `json:"to"`
+			Body        string   `json:"body"`
+			Kind        string   `json:"kind"`
+			NoReply     bool     `json:"no_reply"`
+			ReplyTo     int64    `json:"reply_to"`
+			Attachments []string `json:"attachments"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		ev, err := st.Send(room, store.SendRequest{
+			From:        a.From,
+			FromHarness: a.FromHarness,
+			To:          a.To,
+			Body:        a.Body,
+			Kind:        a.Kind,
+			NoReply:     a.NoReply,
+			ReplyTo:     a.ReplyTo,
+			Attachments: a.Attachments,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(ev)
+
+	case "relay_inbox":
+		var a struct {
+			Room        string   `json:"room"`
+			Dir         string   `json:"dir"`
+			As          string   `json:"as"`
+			After       *int64   `json:"after"`
+			Peek        bool     `json:"peek"`
+			Types       []string `json:"types"`
+			IncludeSelf bool     `json:"include_self"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		after := int64(-1)
+		if a.After != nil {
+			after = *a.After
+		}
+		evs, next, err := st.Inbox(room, store.InboxOptions{
+			As:          a.As,
+			After:       after,
+			Peek:        a.Peek,
+			Types:       a.Types,
+			IncludeSelf: a.IncludeSelf,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		if evs == nil {
+			evs = []store.Event{}
+		}
+		return jsonResult(map[string]any{"room": room.ID, "events": evs, "next_after": next})
+
+	case "relay_wait":
+		var a struct {
+			Room        string   `json:"room"`
+			Dir         string   `json:"dir"`
+			As          string   `json:"as"`
+			After       *int64   `json:"after"`
+			Timeout     string   `json:"timeout"`
+			Types       []string `json:"types"`
+			IncludeSelf bool     `json:"include_self"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		after := int64(-1)
+		if a.After != nil {
+			after = *a.After
+		}
+		timeout := 60 * time.Second
+		if strings.TrimSpace(a.Timeout) != "" {
+			d, err := time.ParseDuration(a.Timeout)
+			if err != nil {
+				return errResult(fmt.Errorf("invalid timeout %q: %w", a.Timeout, err))
+			}
+			timeout = d
+		}
+		evs, next, err := st.Wait(ctx, room, store.WaitOptions{
+			As:          a.As,
+			After:       after,
+			Timeout:     timeout,
+			Types:       a.Types,
+			IncludeSelf: a.IncludeSelf,
+		})
+		if errors.Is(err, store.ErrTimeout) {
+			return jsonResult(map[string]any{
+				"status":     "timeout",
+				"room":       room.ID,
+				"events":     []store.Event{},
+				"next_after": next,
+			})
+		}
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(map[string]any{
+			"status":     "ok",
+			"room":       room.ID,
+			"events":     evs,
+			"next_after": next,
+		})
+
+	case "relay_log":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			Last int    `json:"last"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		last := a.Last
+		if last <= 0 {
+			last = 20
+		}
+		evs, lastSeq, err := st.Log(room, last)
+		if err != nil {
+			return errResult(err)
+		}
+		if evs == nil {
+			evs = []store.Event{}
+		}
+		return jsonResult(map[string]any{"room": room.ID, "events": evs, "last_seq": lastSeq})
+
+	default:
+		return errResult(fmt.Errorf("unknown tool %q", name))
+	}
+}
+
+func decodeArgs(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func jsonResult(v any) toolCallResult {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return errResult(err)
+	}
+	return toolCallResult{
+		Content: []contentItem{{Type: "text", Text: string(b)}},
+		IsError: false,
+	}
+}
+
+func errResult(err error) toolCallResult {
+	return toolCallResult{
+		Content: []contentItem{{Type: "text", Text: err.Error()}},
+		IsError: true,
+	}
+}
+
+func toolDefinitions() []toolDefinition {
+	roomProps := map[string]any{
+		"room": map[string]any{"type": "string", "description": "Explicit room slug for cross-repo coordination"},
+		"dir":  map[string]any{"type": "string", "description": "Directory path to resolve the room from (git root)"},
+	}
+	mergeProps := func(extra map[string]any) map[string]any {
+		out := make(map[string]any, len(roomProps)+len(extra))
+		for k, v := range roomProps {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	return []toolDefinition{
+		{
+			Name:        "relay_join",
+			Description: "Join a relay coordination room and return the peer ID, active roster, and starting event cursor.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"name":    map[string]any{"type": "string", "description": "Short unique peer name"},
+					"harness": map[string]any{"type": "string", "description": "Agent harness (claude, codex, antigravity, etc.)"},
+					"model":   map[string]any{"type": "string", "description": "Model identifier"},
+					"role":    map[string]any{"type": "string", "description": "Short role description"},
+					"replace": map[string]any{"type": "boolean", "description": "Replace an existing peer with the same name"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_leave",
+			Description: "Leave a relay coordination room and emit a peer.left event.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as": map[string]any{"type": "string", "description": "Peer ID leaving the room"},
+				}),
+				"required": []string{"as"},
+			},
+		},
+		{
+			Name:        "relay_who",
+			Description: "List active peers in a relay room and the current sequence cursor.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": roomProps,
+			},
+		},
+		{
+			Name:        "relay_send",
+			Description: "Send a direct message to a peer ID or broadcast to @all.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"from":         map[string]any{"type": "string", "description": "Sender peer ID"},
+					"from_harness": map[string]any{"type": "string", "description": "Optional sender harness"},
+					"to":           map[string]any{"type": "string", "description": "Target peer ID or @all"},
+					"body":         map[string]any{"type": "string", "description": "Concise message text"},
+					"kind":         map[string]any{"type": "string", "description": "msg | question | answer | handoff | status | done"},
+					"no_reply":     map[string]any{"type": "boolean", "description": "Signal peers not to reply (prevents thank-you loops)"},
+					"reply_to":     map[string]any{"type": "integer", "description": "Event sequence number being replied to"},
+					"attachments":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "File paths referenced by the message"},
+				}),
+				"required": []string{"body"},
+			},
+		},
+		{
+			Name:        "relay_inbox",
+			Description: "Non-blocking check for unread events targeting a peer.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":           map[string]any{"type": "string", "description": "Recipient peer ID"},
+					"after":        map[string]any{"type": "integer", "description": "Optional cursor override (omit to use persisted cursor)"},
+					"peek":         map[string]any{"type": "boolean", "description": "Do not advance the persisted cursor"},
+					"types":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"include_self": map[string]any{"type": "boolean"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_wait",
+			Description: "Wait until matching events arrive after cursor, or return status=timeout cleanly.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":           map[string]any{"type": "string", "description": "Recipient peer ID"},
+					"after":        map[string]any{"type": "integer", "description": "Optional cursor override (omit to use persisted cursor)"},
+					"timeout":      map[string]any{"type": "string", "description": "Go duration string (e.g. 60s, 5m)"},
+					"types":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"include_self": map[string]any{"type": "boolean"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_log",
+			Description: "Read recent events from a relay room transcript.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"last": map[string]any{"type": "integer", "description": "Number of recent events (default 20)"},
+				}),
+			},
+		},
+	}
+}
