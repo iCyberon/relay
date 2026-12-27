@@ -21,16 +21,22 @@ func (m Model) View() string {
 		h = 32
 	}
 
-	banner := m.renderHeader(w)
-	footer := m.renderFooter(w)
-
-	bodyH := h - lipgloss.Height(banner) - lipgloss.Height(footer)
-	if bodyH < 6 {
-		bodyH = 6
+	prefix := ""
+	if m.kittyEnabled {
+		bs := m.bannerSlot
+		prefix += bs.drainEscapes()
+		cs := m.chartSlot
+		prefix += cs.drainEscapes()
 	}
 
+	banner := m.renderHeader(w)
+	footer := m.renderFooter(w)
+	bodyH := max(6, h-lipgloss.Height(banner)-lipgloss.Height(footer))
+
 	var body string
-	if m.inspecting && len(m.filteredEvents()) > 0 {
+	if m.viewMode == viewDashboard {
+		body = m.renderDashboard(w, bodyH)
+	} else if m.inspecting && len(m.filteredEvents()) > 0 {
 		switch {
 		case w >= 116:
 			leftW := clampInt(w*24/100, 26, 32)
@@ -67,11 +73,19 @@ func (m Model) View() string {
 	if lines := strings.Split(screen, "\n"); len(lines) > h {
 		screen = strings.Join(lines[:h], "\n")
 	}
-	return screen
+	if m.pickerOpen {
+		return prefix + m.renderRoomPicker(w, h)
+	}
+	return prefix + screen
 }
 
 func (m Model) renderHeader(w int) string {
-	banner := RenderSignalBanner(w, 3, m.phase, m.pulses)
+	var banner string
+	if m.kittyEnabled && m.bannerSlot.activeID > 0 {
+		banner = KittyPlaceholderGrid(m.bannerSlot.activeID, w, 3)
+	} else {
+		banner = RenderSignalBanner(w, 3, m.phase, m.pulses)
+	}
 
 	roomLabel := "NO ROOM"
 	if m.activeRoom.Name != "" {
@@ -79,7 +93,7 @@ func (m Model) renderHeader(w int) string {
 	}
 	demoTag := ""
 	if m.demoMode {
-		demoTag = "  " + lipgloss.NewStyle().
+		demoTag = " " + lipgloss.NewStyle().
 			Background(HexAmber).
 			Foreground(HexObsidian).
 			Bold(true).
@@ -87,15 +101,30 @@ func (m Model) renderHeader(w int) string {
 			Render("DEMO")
 	}
 
-	title := lipgloss.NewStyle().
+	roomPill := lipgloss.NewStyle().
+		Background(HexSelectBG).
 		Foreground(HexBright).
 		Bold(true).
-		Render("▓▒░ RELAY // "+roomLabel) + demoTag
+		Padding(0, 1).
+		Render(roomLabel + " ⌄r")
 
-	rightStats := lipgloss.NewStyle().
-		Foreground(HexCodex).
-		Bold(true).
-		Render(fmt.Sprintf("%d PEERS  ·  #%d EVENTS  ·  %s", len(m.peers), m.lastSeenSeq, filterLabels[m.filterMode]))
+	dirHint := ""
+	if m.activeRoom.Dir != "" && w >= 100 {
+		dirHint = " " + lipgloss.NewStyle().Foreground(HexDim).Render(truncate(m.activeRoom.Dir, 28))
+	}
+
+	title := lipgloss.NewStyle().Foreground(HexBright).Bold(true).Render("▓▒░ RELAY // ") + roomPill + demoTag + dirHint
+
+	active, _ := m.splitRooms()
+	dashStyle := lipgloss.NewStyle().Foreground(HexMuted)
+	if m.viewMode == viewDashboard {
+		dashStyle = lipgloss.NewStyle().Foreground(HexAmber).Bold(true)
+	}
+	dashTag := dashStyle.Render(fmt.Sprintf("▦ %d/%d ROOMS (D)", len(active), len(m.rooms)))
+	stats := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render(
+		fmt.Sprintf(" · %d PEERS · #%d", len(m.peers), m.lastSeenSeq),
+	)
+	rightStats := dashTag + stats
 
 	gap := w - lipgloss.Width(title) - lipgloss.Width(rightStats)
 	if gap < 1 {
@@ -104,44 +133,23 @@ func (m Model) renderHeader(w int) string {
 	infoLine := lipgloss.NewStyle().
 		Background(HexSurface).
 		Width(w).
+		MaxWidth(w).
 		Render(title + strings.Repeat(" ", gap) + rightStats)
 
-	tabs := ""
-	if len(m.rooms) > 1 {
-		var parts []string
-		for i, r := range m.rooms {
-			if i >= 6 {
-				break
-			}
-			label := fmt.Sprintf(" %s (%d) ", r.Meta.Name, r.ActivePeers)
-			if i == m.activeIdx {
-				parts = append(parts, lipgloss.NewStyle().
-					Background(HexBorderAct).
-					Foreground(HexObsidian).
-					Bold(true).
-					Render(label))
-			} else {
-				parts = append(parts, lipgloss.NewStyle().
-					Background(HexSurface).
-					Foreground(HexMuted).
-					Render(label))
-			}
-		}
-		tabs = lipgloss.NewStyle().
-			Background(HexObsidian).
-			Width(w).
-			Render(strings.Join(parts, " ")) + "\n"
-	}
-
 	rule := RenderDitherRule(w, ColEmeraldMid)
-	return banner + "\n" + infoLine + "\n" + tabs + rule
+	return banner + "\n" + infoLine + "\n" + rule
+}
+
+func peerCardLineCount(p store.Peer) int {
+	lines := 2
+	if p.Model != "" || p.Role != "" {
+		lines = 3
+	}
+	return lines
 }
 
 func (m Model) renderSidebar(w, h int) string {
-	innerW := w - 4
-	if innerW < 10 {
-		innerW = 10
-	}
+	innerW := max(10, w-4)
 
 	panelStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -150,16 +158,18 @@ func (m Model) renderSidebar(w, h int) string {
 		Width(w - 2).
 		Padding(0, 1)
 
-	peersHeader := lipgloss.NewStyle().
+	peersHeaderLeft := lipgloss.NewStyle().
 		Foreground(HexCodex).
 		Bold(true).
-		MaxWidth(innerW).
-		Render(fmt.Sprintf("◉ ACTIVE PEERS (%d)", len(m.peers)))
-
-	waveW := innerW
-	if waveW < 8 {
-		waveW = 8
+		Render(fmt.Sprintf("◉ PEERS (%d)", len(m.peers)))
+	peersHeaderRight := lipgloss.NewStyle().Foreground(HexMuted).Render("1-9·0 all")
+	hgap := innerW - lipgloss.Width(peersHeaderLeft) - lipgloss.Width(peersHeaderRight)
+	if hgap < 1 {
+		hgap = 1
 	}
+	peersHeader := lipgloss.NewStyle().MaxWidth(innerW).Render(peersHeaderLeft + strings.Repeat(" ", hgap) + peersHeaderRight)
+
+	waveW := max(8, innerW)
 	wave := RenderBrailleWave(m.activityHist, waveW, 3, m.phase)
 
 	counts := map[string]int{}
@@ -173,7 +183,7 @@ func (m Model) renderSidebar(w, h int) string {
 	}
 
 	teleLines := []string{
-		lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render("∿ SIGNAL TELEMETRY"),
+		lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render("∿ TELEMETRY"),
 		RenderDitherRule(innerW, ColBorderDim),
 		wave,
 		"",
@@ -204,8 +214,8 @@ func (m Model) renderSidebar(w, h int) string {
 			}
 			return barHarnesses[i] < barHarnesses[j]
 		})
-		if len(barHarnesses) > 6 {
-			barHarnesses = barHarnesses[:6]
+		if len(barHarnesses) > 5 {
+			barHarnesses = barHarnesses[:5]
 		}
 	}
 	for _, hr := range barHarnesses {
@@ -221,18 +231,30 @@ func (m Model) renderSidebar(w, h int) string {
 
 	teleMaxH := max(4, h-4)
 	teleBox := panelStyle.MaxHeight(teleMaxH).Render(strings.Join(teleLines, "\n"))
-	peerTargetH := h - lipgloss.Height(teleBox)
-	if peerTargetH < 4 {
-		peerTargetH = 4
-	}
+	peerTargetH := max(4, h-lipgloss.Height(teleBox))
 	peerInnerH := max(1, peerTargetH-2)
 
+	hasFilter := len(m.selectedPeers) > 0
 	peerLines := []string{peersHeader, RenderDitherRule(innerW, ColBorderDim)}
 	if len(m.peers) == 0 {
 		peerLines = append(peerLines, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(innerW).Render("  awaiting agents..."))
 	} else {
 		used := len(peerLines)
 		for i, p := range m.peers {
+			isSelected := m.selectedPeers[p.ID]
+			isDim := hasFilter && !isSelected
+
+			keyLabel := ""
+			if i < 9 {
+				if isSelected {
+					keyLabel = lipgloss.NewStyle().Background(HexCodex).Foreground(HexObsidian).Bold(true).Render(fmt.Sprintf("%d", i+1))
+				} else {
+					keyLabel = lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("%d", i+1))
+				}
+			} else {
+				keyLabel = " "
+			}
+
 			hc := harnessHex(p.Harness)
 			dot := "●"
 			statusTxt := "ACTIVE"
@@ -255,17 +277,22 @@ func (m Model) renderSidebar(w, h int) string {
 				dotCol = HexMuted
 			}
 
-			badge := lipgloss.NewStyle().
-				Foreground(HexObsidian).
-				Background(hc).
-				Bold(true).
-				Render(" " + strings.ToUpper(harnessShort(p.Harness)) + " ")
-
-			name := lipgloss.NewStyle().Foreground(HexBright).Bold(true).Render(truncate(p.ID, innerW-15))
-			stTag := lipgloss.NewStyle().Foreground(dotCol).Render(dot + " " + statusTxt)
-			card := []string{
-				lipgloss.NewStyle().MaxWidth(innerW).Render(fmt.Sprintf("%s %s %s", badge, name, stTag)),
+			badgeStyle := lipgloss.NewStyle().Foreground(HexObsidian).Background(hc).Bold(true)
+			nameStyle := lipgloss.NewStyle().Foreground(HexBright).Bold(true)
+			stStyle := lipgloss.NewStyle().Foreground(dotCol)
+			metaStyle := lipgloss.NewStyle().Foreground(HexMuted)
+			if isDim {
+				badgeStyle = lipgloss.NewStyle().Foreground(HexObsidian).Background(HexDim)
+				nameStyle = lipgloss.NewStyle().Foreground(HexDim)
+				stStyle = lipgloss.NewStyle().Foreground(HexDim)
+				metaStyle = lipgloss.NewStyle().Foreground(HexDim)
 			}
+
+			badge := badgeStyle.Render(" " + strings.ToUpper(harnessShort(p.Harness)) + " ")
+			name := nameStyle.Render(truncate(p.ID, max(4, innerW-18)))
+			stTag := stStyle.Render(dot + " " + statusTxt)
+			top := fmt.Sprintf("%s %s %s %s", keyLabel, badge, name, stTag)
+			card := []string{top}
 
 			metaParts := []string{}
 			if p.Model != "" {
@@ -275,9 +302,25 @@ func (m Model) renderSidebar(w, h int) string {
 				metaParts = append(metaParts, p.Role)
 			}
 			if len(metaParts) > 0 {
-				card = append(card, lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("  "+truncate(strings.Join(metaParts, " · "), innerW-2)))
+				card = append(card, metaStyle.Render("  "+truncate(strings.Join(metaParts, " · "), innerW-2)))
 			}
-			card = append(card, lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("  seen "+relTime(p.LastSeen)))
+			card = append(card, metaStyle.Render("  seen "+relTime(p.LastSeen)))
+
+			if isSelected {
+				for ci, cl := range card {
+					pad := innerW - lipgloss.Width(cl) - 1
+					if pad < 0 {
+						pad = 0
+					}
+					card[ci] = lipgloss.NewStyle().Background(HexSelectBG).Foreground(HexCodex).Bold(true).Render("┃") +
+						lipgloss.NewStyle().Background(HexSelectBG).MaxWidth(innerW-1).Render(cl) +
+						lipgloss.NewStyle().Background(HexSelectBG).Render(strings.Repeat(" ", pad))
+				}
+			} else {
+				for ci, cl := range card {
+					card[ci] = lipgloss.NewStyle().MaxWidth(innerW).Render(cl)
+				}
+			}
 
 			remaining := len(m.peers) - i
 			reserve := 0
@@ -307,15 +350,48 @@ func (m Model) renderFeed(w, h int) string {
 	contentW := max(10, innerW-2)
 
 	filtered := m.filteredEvents()
+	styleTag := "SPLIT"
+	if m.logStyle == logStyleGrouped {
+		styleTag = "GROUP"
+	}
 	posTag := "LIVE"
 	if !m.autoFollow && len(filtered) > 0 {
 		posTag = fmt.Sprintf("%d/%d", m.selected+1, len(filtered))
 	}
-	header := lipgloss.NewStyle().
-		Foreground(HexCodex).
-		Bold(true).
-		MaxWidth(innerW).
-		Render(fmt.Sprintf("▸ SIGNAL LOG (%d)  %s", len(filtered), posTag))
+
+	leftHead := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render(fmt.Sprintf("▸ SIGNAL LOG (%d)", len(filtered))) +
+		" " + lipgloss.NewStyle().Foreground(HexDim).Render("["+styleTag+"]")
+
+	if len(m.selectedPeers) > 0 {
+		var chips []string
+		ids := make([]string, 0, len(m.selectedPeers))
+		for id := range m.selectedPeers {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			hr := "agent"
+			for _, p := range m.peers {
+				if p.ID == id {
+					hr = p.Harness
+					break
+				}
+			}
+			chips = append(chips, lipgloss.NewStyle().Foreground(harnessHex(hr)).Bold(true).Render(id+"×"))
+		}
+		leftHead += " " + strings.Join(chips, " ") + " " + lipgloss.NewStyle().Foreground(HexMuted).Render("(0)")
+	}
+
+	posStyle := lipgloss.NewStyle().Foreground(HexMuted)
+	if m.autoFollow {
+		posStyle = lipgloss.NewStyle().Foreground(HexCodex).Bold(true)
+	}
+	rightHead := posStyle.Render(posTag)
+	gap := innerW - lipgloss.Width(leftHead) - lipgloss.Width(rightHead)
+	if gap < 1 {
+		gap = 1
+	}
+	header := lipgloss.NewStyle().MaxWidth(innerW).Render(truncateANSI(leftHead, max(10, innerW-lipgloss.Width(rightHead)-1)) + strings.Repeat(" ", gap) + rightHead)
 
 	innerH := max(1, h-2)
 	listH := max(1, innerH-2)
@@ -324,10 +400,13 @@ func (m Model) renderFeed(w, h int) string {
 	var start, end int
 
 	if len(filtered) == 0 {
+		msg := "  No events yet. Press 'i' to send a message as @human, or wait for agents to join."
+		if len(m.selectedPeers) > 0 {
+			msg = "  No events match the selected peer filter. Press 0 to clear."
+		}
 		bodyRows = []string{
 			"",
-			lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(contentW).Render("  No events yet. Press 'i' to send a message as @human, or wait for agents to join."),
-			lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(contentW).Render("  Example: relay join --dir . --name claude --harness claude --model opus"),
+			lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(contentW).Render(msg),
 		}
 	} else {
 		sel := clampInt(m.selected, 0, len(filtered)-1)
@@ -337,7 +416,20 @@ func (m Model) renderFeed(w, h int) string {
 			if s, ok := rendered[idx]; ok {
 				return s
 			}
-			s := m.renderEventRow(filtered[idx], contentW, idx == sel, m.inspecting)
+			ev := filtered[idx]
+			grouped := false
+			if m.logStyle == logStyleGrouped && idx > 0 && ev.Type == store.EventTypeMsg {
+				prev := filtered[idx-1]
+				if prev.Type == store.EventTypeMsg && prev.From == ev.From {
+					grouped = true
+				}
+			}
+			var s string
+			if m.logStyle == logStyleGrouped {
+				s = m.renderEventGrouped(ev, contentW, idx == sel, m.inspecting, grouped)
+			} else {
+				s = m.renderEventSplit(ev, contentW, idx == sel, m.inspecting)
+			}
 			rendered[idx] = s
 			return s
 		}
@@ -410,9 +502,9 @@ func (m Model) renderFeed(w, h int) string {
 		if i < len(bodyRows) {
 			line = bodyRows[i]
 		}
-		gap := contentW - lipgloss.Width(line)
-		if gap > 0 {
-			line += strings.Repeat(" ", gap)
+		g := contentW - lipgloss.Width(line)
+		if g > 0 {
+			line += strings.Repeat(" ", g)
 		}
 		padded[i] = line + " " + bar[i]
 	}
@@ -449,8 +541,7 @@ func renderScrollbar(height, total, start, end int) []string {
 		thumbH = height
 	}
 	maxStart := max(1, total-visible)
-	thumbTop := (height - thumbH) * start / maxStart
-	thumbTop = clampInt(thumbTop, 0, height-thumbH)
+	thumbTop := clampInt((height-thumbH)*start/maxStart, 0, height-thumbH)
 
 	thumbStyle := lipgloss.NewStyle().Foreground(HexCodex)
 	trackStyle := lipgloss.NewStyle().Foreground(HexBorderDim)
@@ -464,73 +555,101 @@ func renderScrollbar(height, total, start, end int) []string {
 	return out
 }
 
-func (m Model) renderEventRow(ev store.Event, w int, selected, inspecting bool) string {
-	ts := ev.Timestamp.Local().Format("15:04:05")
-	seq := fmt.Sprintf("#%03d", ev.Seq)
-	railColor := HexCodex
+func renderSysDivider(ev store.Event, w int, selected, inspecting bool) string {
+	hm := ev.Timestamp.Local().Format("15:04")
+	seq := fmt.Sprintf("#%d", ev.Seq)
+	glyph := "▲"
+	col := HexCodex
+	switch ev.Type {
+	case store.EventTypePeerLeft:
+		glyph = "▽"
+		col = HexMuted
+	case store.EventTypePeerPing:
+		glyph = "◇"
+		col = HexAmber
+	case store.EventTypePeerPong:
+		glyph = "◆"
+		col = HexCodex
+	}
+	railCol := HexCodex
 	if inspecting {
-		railColor = HexAmber
+		railCol = HexAmber
 	}
-
-	paintLine := func(gutter, content string) string {
-		if selected {
-			rail := lipgloss.NewStyle().Background(HexSelectBG).Foreground(railColor).Bold(true).Render(gutter)
-			restW := max(1, w-lipgloss.Width(gutter))
-			rest := lipgloss.NewStyle().Background(HexSelectBG).MaxWidth(restW).Render(content)
-			pad := restW - lipgloss.Width(rest)
-			if pad > 0 {
-				rest += lipgloss.NewStyle().Background(HexSelectBG).Render(strings.Repeat(" ", pad))
-			}
-			return rail + rest
-		}
-		rail := lipgloss.NewStyle().Foreground(HexBorderDim).Render(gutter)
-		return lipgloss.NewStyle().MaxWidth(w).Render(rail + content)
+	bodyMax := max(8, w-18)
+	left := lipgloss.NewStyle().Foreground(HexDim).Render(hm) + " " +
+		lipgloss.NewStyle().Foreground(col).Bold(true).Render(glyph) + " " +
+		lipgloss.NewStyle().Foreground(harnessHex(ev.FromHarness)).Render(truncate(ev.Body, bodyMax))
+	right := lipgloss.NewStyle().Foreground(HexDim).Render(seq)
+	ruleLen := w - lipgloss.Width(left) - lipgloss.Width(right) - 4
+	if ruleLen < 2 {
+		ruleLen = 2
 	}
-
-	selGutter := "┃ "
-	unselGutter := "│ "
-
-	if ev.Type == store.EventTypePeerJoined || ev.Type == store.EventTypePeerLeft || ev.Type == store.EventTypePeerPing || ev.Type == store.EventTypePeerPong {
-		glyph := "▲"
-		col := HexCodex
-		switch ev.Type {
-		case store.EventTypePeerLeft:
-			glyph = "▽"
-			col = HexMuted
-		case store.EventTypePeerPing:
-			glyph = "◇"
-			col = HexAmber
-		case store.EventTypePeerPong:
-			glyph = "◆"
-			col = HexCodex
-		}
-		prefix := unselGutter
-		ptr := ""
-		if selected {
-			prefix = selGutter
-			ptr = lipgloss.NewStyle().Foreground(railColor).Bold(true).Render("▸ ")
-		}
-		meta := fmt.Sprintf("%s%s %s %s",
-			ptr,
-			lipgloss.NewStyle().Foreground(HexMuted).Render(seq+" "+ts),
-			lipgloss.NewStyle().Foreground(col).Bold(true).Render(glyph),
-			lipgloss.NewStyle().Foreground(harnessHex(ev.FromHarness)).Render(truncate(ev.Body, max(8, w-22))),
-		)
-		return paintLine(prefix, meta)
-	}
-
-	fromCol := harnessHex(ev.FromHarness)
-	headerParts := []string{}
+	line := left + " " + lipgloss.NewStyle().Foreground(HexBorderDim).Render(strings.Repeat("┄", ruleLen)) + " " + right
 	if selected {
-		headerParts = append(headerParts, lipgloss.NewStyle().Foreground(railColor).Bold(true).Render("▸"))
+		rail := lipgloss.NewStyle().Background(HexElevatedHot).Foreground(railCol).Bold(true).Render("┃ ")
+		restW := max(1, w-2)
+		rest := lipgloss.NewStyle().Background(HexElevatedHot).MaxWidth(restW).Render(line)
+		pad := restW - lipgloss.Width(rest)
+		if pad > 0 {
+			rest += lipgloss.NewStyle().Background(HexElevatedHot).Render(strings.Repeat(" ", pad))
+		}
+		return rail + rest
 	}
-	headerParts = append(headerParts,
-		lipgloss.NewStyle().Foreground(HexMuted).Render(seq+" "+ts),
-		lipgloss.NewStyle().Foreground(fromCol).Bold(true).Render(ev.From),
-		lipgloss.NewStyle().Foreground(HexMuted).Render("→"),
-		lipgloss.NewStyle().Foreground(HexBright).Bold(ev.To == "@all").Render(ev.To),
-	)
+	return lipgloss.NewStyle().MaxWidth(w).Render("  " + line)
+}
 
+func (m Model) renderEventSplit(ev store.Event, w int, selected, inspecting bool) string {
+	if ev.Type != store.EventTypeMsg {
+		return renderSysDivider(ev, w, selected, inspecting)
+	}
+	gutterW := 15
+	if w < 52 {
+		gutterW = 11
+	}
+	proseW := max(10, w-gutterW-3)
+	railCol := HexCodex
+	if inspecting {
+		railCol = HexAmber
+	}
+	bg := HexObsidian
+	if selected {
+		bg = HexElevatedHot
+	}
+
+	hm := ev.Timestamp.Local().Format("15:04")
+	seqTxt := fmt.Sprintf("#%02d", ev.Seq)
+	senderTxt := truncate(ev.From, gutterW-2)
+	if selected {
+		senderTxt = "▸ " + truncate(ev.From, gutterW-4)
+	}
+	gLine0 := padLeftStyle(senderTxt, gutterW, lipgloss.NewStyle().Background(bg).Foreground(harnessHex(ev.FromHarness)).Bold(true))
+
+	var seqRendered string
+	if selected {
+		seqRendered = lipgloss.NewStyle().Background(railCol).Foreground(HexObsidian).Bold(true).Render(seqTxt)
+	} else {
+		seqRendered = lipgloss.NewStyle().Background(bg).Foreground(HexDim).Render(seqTxt)
+	}
+	timeRendered := lipgloss.NewStyle().Background(bg).Foreground(HexDim).Render(" " + hm)
+	g1Raw := seqRendered + timeRendered
+	g1Pad := gutterW - lipgloss.Width(g1Raw)
+	if g1Pad < 0 {
+		g1Pad = 0
+	}
+	gLine1 := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", g1Pad)) + g1Raw
+	gBlank := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", gutterW))
+
+	divChar := " │ "
+	divStyle := lipgloss.NewStyle().Background(bg).Foreground(HexBorderDim)
+	if selected {
+		divChar = " ┃ "
+		divStyle = lipgloss.NewStyle().Background(bg).Foreground(railCol).Bold(true)
+	}
+	div := divStyle.Render(divChar)
+
+	metaParts := []string{
+		lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render("→ " + ev.To),
+	}
 	if ev.Kind != "" && ev.Kind != store.KindMsg {
 		pillCol := HexBorderDim
 		pillFG := HexBright
@@ -541,57 +660,406 @@ func (m Model) renderEventRow(ev store.Event, w int, selected, inspecting bool) 
 		case store.KindQuestion:
 			pillCol = HexCyan
 			pillFG = HexObsidian
-		case store.KindAnswer:
-			pillCol = HexCodex
-			pillFG = HexObsidian
-		case store.KindDone:
+		case store.KindAnswer, store.KindDone:
 			pillCol = HexCodex
 			pillFG = HexObsidian
 		}
-		headerParts = append(headerParts, lipgloss.NewStyle().
-			Background(pillCol).
-			Foreground(pillFG).
-			Bold(true).
-			Render(" "+strings.ToUpper(ev.Kind)+" "))
+		metaParts = append(metaParts, lipgloss.NewStyle().Background(pillCol).Foreground(pillFG).Bold(true).Render(" "+strings.ToUpper(ev.Kind)+" "))
 	}
 	if ev.NoReply {
-		headerParts = append(headerParts, lipgloss.NewStyle().Foreground(HexMuted).Render("[no-reply]"))
+		metaParts = append(metaParts, lipgloss.NewStyle().Background(bg).Foreground(HexDim).Render("[no-reply]"))
 	}
 	if ev.ReplyTo > 0 {
-		headerParts = append(headerParts, lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("↳#%d", ev.ReplyTo)))
+		metaParts = append(metaParts, lipgloss.NewStyle().Background(bg).Foreground(HexCyan).Render(fmt.Sprintf("↳#%d", ev.ReplyTo)))
 	}
 
-	gutter := unselGutter
-	if selected {
-		gutter = selGutter
-	}
-
-	bodyW := max(8, w-4)
-	wrapped := wrapText(ev.Body, bodyW)
+	wrapped := wrapText(ev.Body, proseW)
 	const maxFeedLines = 6
-	truncatedMore := 0
+	moreLines := 0
 	if len(wrapped) > maxFeedLines {
-		truncatedMore = len(wrapped) - (maxFeedLines - 1)
+		moreLines = len(wrapped) - (maxFeedLines - 1)
 		wrapped = wrapped[:maxFeedLines-1]
 	}
 
-	lines := make([]string, 0, len(wrapped)+3)
-	lines = append(lines, paintLine(gutter, strings.Join(headerParts, " ")))
-	for _, wl := range wrapped {
-		lines = append(lines, paintLine(gutter, "  "+lipgloss.NewStyle().Foreground(HexBright).Render(wl)))
+	bodyCol := HexText
+	if selected {
+		bodyCol = HexBright
 	}
-	if truncatedMore > 0 {
-		more := fmt.Sprintf("… (+%d more lines · enter to inspect)", truncatedMore)
-		lines = append(lines, paintLine(gutter, "  "+lipgloss.NewStyle().Foreground(HexMuted).Italic(true).Render(truncate(more, bodyW))))
+
+	rightLines := make([]string, 0, len(wrapped)+3)
+	rightLines = append(rightLines, strings.Join(metaParts, lipgloss.NewStyle().Background(bg).Render(" ")))
+	for _, wl := range wrapped {
+		rightLines = append(rightLines, lipgloss.NewStyle().Background(bg).Foreground(bodyCol).Render(wl))
+	}
+	if moreLines > 0 {
+		rightLines = append(rightLines, lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Italic(true).Render(truncate(fmt.Sprintf("… (+%d more · enter to inspect)", moreLines), proseW)))
 	}
 	if len(ev.Attachments) > 0 {
 		chips := make([]string, 0, len(ev.Attachments))
 		for _, a := range ev.Attachments {
 			chips = append(chips, "📎 "+a)
 		}
-		lines = append(lines, paintLine(gutter, "  "+lipgloss.NewStyle().Foreground(HexAmber).Render(truncate(strings.Join(chips, "  "), bodyW))))
+		rightLines = append(rightLines, lipgloss.NewStyle().Background(bg).Foreground(HexAmber).Render(truncate(strings.Join(chips, "  "), proseW)))
+	}
+
+	lines := make([]string, 0, len(rightLines))
+	for i, rl := range rightLines {
+		left := gBlank
+		if i == 0 {
+			left = gLine0
+		} else if i == 1 {
+			left = gLine1
+		}
+		r := lipgloss.NewStyle().Background(bg).MaxWidth(proseW).Render(rl)
+		if selected {
+			pad := proseW - lipgloss.Width(r)
+			if pad > 0 {
+				r += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad))
+			}
+		}
+		lines = append(lines, left+div+r)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderEventGrouped(ev store.Event, w int, selected, inspecting, grouped bool) string {
+	if ev.Type != store.EventTypeMsg {
+		return renderSysDivider(ev, w, selected, inspecting)
+	}
+	railCol := HexCodex
+	if inspecting {
+		railCol = HexAmber
+	}
+	bg := HexObsidian
+	gutter := "│ "
+	if selected {
+		bg = HexElevatedHot
+		gutter = "┃ "
+	}
+	paint := func(content string) string {
+		if selected {
+			rail := lipgloss.NewStyle().Background(bg).Foreground(railCol).Bold(true).Render(gutter)
+			restW := max(1, w-2)
+			rest := lipgloss.NewStyle().Background(bg).MaxWidth(restW).Render(content)
+			pad := restW - lipgloss.Width(rest)
+			if pad > 0 {
+				rest += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad))
+			}
+			return rail + rest
+		}
+		rail := lipgloss.NewStyle().Foreground(HexBorderDim).Render(gutter)
+		return lipgloss.NewStyle().MaxWidth(w).Render(rail + content)
+	}
+
+	hm := ev.Timestamp.Local().Format("15:04")
+	bodyW := max(8, w-4)
+	bodyCol := HexText
+	if selected {
+		bodyCol = HexBright
+	}
+
+	lines := []string{}
+	if !grouped {
+		parts := []string{}
+		if selected {
+			parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(railCol).Bold(true).Render("▸"))
+		}
+		parts = append(parts,
+			lipgloss.NewStyle().Background(bg).Foreground(harnessHex(ev.FromHarness)).Bold(true).Render(ev.From),
+			lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render("→ "+ev.To),
+		)
+		if ev.Kind != "" && ev.Kind != store.KindMsg {
+			parts = append(parts, lipgloss.NewStyle().Background(HexAmber).Foreground(HexObsidian).Bold(true).Render(" "+strings.ToUpper(ev.Kind)+" "))
+		}
+		if ev.NoReply {
+			parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(HexDim).Render("[no-reply]"))
+		}
+		if ev.ReplyTo > 0 {
+			parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(HexCyan).Render(fmt.Sprintf("↳#%d", ev.ReplyTo)))
+		}
+		parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(HexDim).Render(fmt.Sprintf("%s · #%d", hm, ev.Seq)))
+		lines = append(lines, paint(strings.Join(parts, " ")))
+	} else if selected || (ev.Kind != "" && ev.Kind != store.KindMsg) {
+		var parts []string
+		if selected {
+			parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(railCol).Bold(true).Render("▸"))
+		}
+		if ev.Kind != "" && ev.Kind != store.KindMsg {
+			parts = append(parts,
+				lipgloss.NewStyle().Background(HexSurface).Foreground(HexAmber).Bold(true).Render("["+strings.ToUpper(ev.Kind)+"]"),
+				lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render("→ "+ev.To),
+			)
+		}
+		if selected {
+			parts = append(parts, lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render(fmt.Sprintf("%s · #%d", hm, ev.Seq)))
+		}
+		lines = append(lines, paint("  "+strings.Join(parts, " ")))
+	}
+
+	wrapped := wrapText(ev.Body, bodyW)
+	const maxFeedLines = 6
+	moreLines := 0
+	if len(wrapped) > maxFeedLines {
+		moreLines = len(wrapped) - (maxFeedLines - 1)
+		wrapped = wrapped[:maxFeedLines-1]
+	}
+	for _, wl := range wrapped {
+		lines = append(lines, paint("  "+lipgloss.NewStyle().Background(bg).Foreground(bodyCol).Render(wl)))
+	}
+	if moreLines > 0 {
+		lines = append(lines, paint("  "+lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Italic(true).Render(truncate(fmt.Sprintf("… (+%d more · enter to inspect)", moreLines), bodyW))))
+	}
+	if len(ev.Attachments) > 0 {
+		chips := make([]string, 0, len(ev.Attachments))
+		for _, a := range ev.Attachments {
+			chips = append(chips, "📎 "+a)
+		}
+		lines = append(lines, paint("  "+lipgloss.NewStyle().Background(bg).Foreground(HexAmber).Render(truncate(strings.Join(chips, "  "), bodyW))))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderDashboard(w, h int) string {
+	active, idle := m.splitRooms()
+	liveAgents := 0
+	attnRooms := 0
+	for _, r := range active {
+		liveAgents += r.ActivePeers
+		if r.NeedsAttention {
+			attnRooms++
+		}
+	}
+	buckets, msgsHour, peak := m.globalActivityBuckets(36)
+
+	tileGap := 1
+	tileW := max(14, (w-tileGap*3)/4)
+	makeTile := func(label, val, sub string, col lipgloss.Color) string {
+		lines := []string{
+			lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(tileW - 4).Render(label),
+			lipgloss.NewStyle().Foreground(col).Bold(true).MaxWidth(tileW - 4).Render(val),
+			lipgloss.NewStyle().Foreground(HexDim).MaxWidth(tileW - 4).Render(truncate(sub, tileW-4)),
+		}
+		return lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(HexBorderDim).
+			Background(HexSurface).
+			Width(tileW - 2).
+			Padding(0, 1).
+			Render(strings.Join(lines, "\n"))
+	}
+	t1 := makeTile("ACTIVE ROOMS", fmt.Sprintf("%d", len(active)), fmt.Sprintf("of %d total", len(m.rooms)), HexCodex)
+	t2 := makeTile("LIVE AGENTS", fmt.Sprintf("%d", liveAgents), "across active rooms", HexCyan)
+	t3 := makeTile("NEEDS ATTN", fmt.Sprintf("%d", attnRooms), "ping? or open ?", HexAmber)
+	t4 := makeTile("MSGS / 60M", fmt.Sprintf("%d", msgsHour), fmt.Sprintf("peak %d / bucket", peak), HexCodex)
+	kpiRow := lipgloss.JoinHorizontal(lipgloss.Top, t1, " ", t2, " ", t3, " ", t4)
+
+	chartInnerW := max(16, w-4)
+	var chartBody string
+	if m.kittyEnabled && m.chartSlot.activeID > 0 {
+		chartBody = KittyPlaceholderGrid(m.chartSlot.activeID, chartInnerW, 4)
+	} else {
+		chartBody = RenderBrailleWave(buckets, chartInnerW, 4, m.phase)
+	}
+	chartHead := lipgloss.NewStyle().Foreground(HexAmber).Bold(true).Render("∿ GLOBAL ACTIVITY (60m)") +
+		"  " + lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("%d msgs · peak %d", msgsHour, peak))
+	chartBox := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(HexBorderDim).
+		Background(HexObsidian).
+		Width(w - 2).
+		Padding(0, 1).
+		Render(chartHead + "\n" + chartBody)
+
+	parts := []string{kpiRow, chartBox}
+	usedH := lipgloss.Height(kpiRow) + lipgloss.Height(chartBox)
+
+	secHead := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render("◉ ACTIVE ROOMS — 1-9 or click to jump · r search all")
+	parts = append(parts, secHead)
+	usedH++
+
+	cols := dashboardCols(w)
+	cardW := max(20, (w-(cols-1))/cols)
+	if len(active) == 0 {
+		parts = append(parts, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).Render("  No active rooms right now. Press 'r' to browse all rooms."))
+		usedH++
+	} else {
+		for rowStart := 0; rowStart < len(active); rowStart += cols {
+			if usedH+6 > h {
+				break
+			}
+			var cards []string
+			for c := 0; c < cols; c++ {
+				idx := rowStart + c
+				if idx >= len(active) {
+					break
+				}
+				r := active[idx]
+				bCol := HexBorderDim
+				if r.NeedsAttention {
+					bCol = HexAmber
+				}
+				if idx == m.dashSelected {
+					bCol = HexCodex
+				}
+				key := " "
+				if idx < 9 {
+					key = lipgloss.NewStyle().Background(HexSelectBG).Foreground(HexCodex).Bold(true).Render(fmt.Sprintf("%d", idx+1))
+				}
+				attn := ""
+				if r.NeedsAttention {
+					attn = " " + lipgloss.NewStyle().Foreground(HexAmber).Render("◈ attn")
+				}
+				top := lipgloss.NewStyle().MaxWidth(cardW - 4).Render(key + " " + lipgloss.NewStyle().Foreground(HexBright).Bold(true).Render(truncate(r.Meta.Name, cardW-14)) + attn)
+				dirLine := lipgloss.NewStyle().Foreground(HexDim).MaxWidth(cardW - 4).Render(truncate(r.Meta.Dir, cardW-4))
+
+				badges := make([]string, 0, min(4, len(r.Peers)))
+				for pi, p := range r.Peers {
+					if pi >= 4 {
+						break
+					}
+					label := strings.ToUpper(harnessShort(p.Harness))
+					if p.Status == store.StatusPinged {
+						label += "?"
+					}
+					badges = append(badges, lipgloss.NewStyle().Background(harnessHex(p.Harness)).Foreground(HexObsidian).Bold(true).Render(" "+label+" "))
+				}
+				badgeLine := lipgloss.NewStyle().MaxWidth(cardW - 4).Render(strings.Join(badges, " "))
+				lastBody := "no messages yet"
+				if r.LastEvent != nil {
+					lastBody = fmt.Sprintf("%s: %s", r.LastEvent.From, strings.ReplaceAll(r.LastEvent.Body, "\n", " "))
+				}
+				lastLine := lipgloss.NewStyle().Foreground(HexText).MaxWidth(cardW - 4).Render(truncate(lastBody, cardW-4))
+				foot := lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(cardW - 4).Render(fmt.Sprintf("%d peers · #%d · %s", r.ActivePeers, r.TotalEvents, relTime(r.LastActivity)))
+
+				card := lipgloss.NewStyle().
+					Border(lipgloss.RoundedBorder()).
+					BorderForeground(bCol).
+					Background(HexSurface).
+					Width(cardW - 2).
+					Padding(0, 1).
+					Render(strings.Join([]string{top, dirLine, badgeLine, lastLine, foot}, "\n"))
+				cards = append(cards, card)
+			}
+			rowStr := lipgloss.JoinHorizontal(lipgloss.Top, joinWithGap(cards, " ")...)
+			parts = append(parts, rowStr)
+			usedH += lipgloss.Height(rowStr)
+		}
+	}
+
+	remH := h - usedH
+	if remH >= 2 && len(idle) > 0 {
+		parts = append(parts, lipgloss.NewStyle().Foreground(HexMuted).Bold(true).Render(fmt.Sprintf("◌ RECENT / IDLE ROOMS (%d)", len(idle))))
+		remH--
+		for i, r := range idle {
+			if i >= remH {
+				break
+			}
+			last := ""
+			if r.LastEvent != nil {
+				last = strings.ReplaceAll(r.LastEvent.Body, "\n", " ")
+			}
+			row := fmt.Sprintf("  %-20s %-36s #%d  %s",
+				truncate(r.Meta.Name, 20),
+				truncate(last, 36),
+				r.TotalEvents,
+				relTime(r.LastActivity),
+			)
+			st := lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(w)
+			if len(active)+i == m.dashSelected {
+				st = lipgloss.NewStyle().Background(HexElevatedHot).Foreground(HexBright).MaxWidth(w)
+			}
+			parts = append(parts, st.Render(row))
+		}
+	}
+
+	out := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	if lines := strings.Split(out, "\n"); len(lines) > h {
+		out = strings.Join(lines[:h], "\n")
+	}
+	return lipgloss.NewStyle().MaxHeight(h).Render(out)
+}
+
+func (m Model) renderRoomPicker(w, h int) string {
+	boxW := min(72, w-6)
+	boxH := min(h-6, 22)
+	innerW := max(16, boxW-4)
+	matches := m.filteredRooms()
+
+	countTxt := lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("%d/%d", len(matches), len(m.rooms)))
+	searchLeft := m.pickerInput.View()
+	sgap := innerW - lipgloss.Width(searchLeft) - lipgloss.Width(countTxt)
+	if sgap < 1 {
+		sgap = 1
+	}
+	searchLine := lipgloss.NewStyle().Background(HexSurface).MaxWidth(innerW).Render(searchLeft + strings.Repeat(" ", sgap) + countTxt)
+
+	listH := max(2, boxH-5)
+	maxItems := max(1, listH/2)
+	sel := clampInt(m.pickerIdx, 0, max(0, len(matches)-1))
+	start := 0
+	if sel >= maxItems {
+		start = sel - maxItems + 1
+	}
+
+	lines := []string{searchLine, RenderDitherRule(innerW, ColPhosphor)}
+	if len(matches) == 0 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).Render("  no matching rooms"))
+	} else {
+		q := strings.ToLower(strings.TrimSpace(m.pickerInput.Value()))
+		for i := start; i < len(matches) && i < start+maxItems; i++ {
+			r := matches[i].Room
+			isAct := i == sel
+			bg := HexObsidian
+			rail := "  "
+			if isAct {
+				bg = HexElevatedHot
+				rail = "┃ "
+			}
+			dot := "◌"
+			dotCol := HexDim
+			if r.ActivePeers > 0 {
+				dot = "◉"
+				dotCol = HexCodex
+			}
+			nameHL := highlightFuzzy(r.Meta.Name, q, HexBright, HexAmber, bg)
+			cur := ""
+			if r.Meta.ID == m.activeRoom.ID {
+				cur = " " + lipgloss.NewStyle().Background(bg).Foreground(HexCodex).Render("[cur]")
+			}
+			right := lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render(fmt.Sprintf("%dp #%d %s", r.ActivePeers, r.TotalEvents, relTime(r.LastActivity)))
+			left := lipgloss.NewStyle().Background(bg).Foreground(dotCol).Render(dot+" ") + nameHL + cur
+			lgap := innerW - 2 - lipgloss.Width(left) - lipgloss.Width(right)
+			if lgap < 1 {
+				lgap = 1
+			}
+			row1 := lipgloss.NewStyle().Background(bg).MaxWidth(innerW-2).Render(left + strings.Repeat(" ", lgap) + right)
+			row2 := lipgloss.NewStyle().Background(bg).Foreground(HexDim).MaxWidth(innerW-2).Render("  " + truncate(r.Meta.Dir, innerW-6))
+			railStyle := lipgloss.NewStyle().Background(bg).Foreground(HexCodex).Bold(true)
+			for _, ln := range []string{row1, row2} {
+				pad := innerW - 2 - lipgloss.Width(ln)
+				if pad < 0 {
+					pad = 0
+				}
+				lines = append(lines, railStyle.Render(rail)+ln+lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad)))
+			}
+		}
+	}
+	for len(lines) < boxH-3 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, RenderDitherRule(innerW, ColBorderDim))
+	lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("↑↓ navigate · enter switch room · esc close · fuzzy search"))
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(HexBorderAct).
+		Background(HexObsidian).
+		Width(boxW - 2).
+		Padding(0, 1).
+		Render(strings.Join(lines, "\n"))
+
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box,
+		lipgloss.WithWhitespaceBackground(HexObsidian))
 }
 
 func (m Model) renderFooter(w int) string {
@@ -613,9 +1081,11 @@ func (m Model) renderFooter(w int) string {
 			}
 			status = lipgloss.NewStyle().Foreground(col).Render("  │ " + m.statusMsg)
 		}
-		hintText := "i compose · ↑↓/wheel scroll · enter inspect · tab room · f filter · G live · q quit"
-		if m.inspecting {
-			hintText = "↑↓/wheel next/prev msg · [/] scroll detail · enter/esc close inspect · i compose · q quit"
+		hintText := "1-9 filter peer · 0 all · v split/group · r/⌃K rooms · D dash · enter inspect · i compose · q quit"
+		if m.viewMode == viewDashboard {
+			hintText = "1-9 jump room · arrows move · enter open · r/⌃K search · D/esc back · q quit"
+		} else if m.inspecting {
+			hintText = "↑↓/wheel next/prev msg · [/] scroll detail · enter/esc close · v view · r rooms · q quit"
 		}
 		hints := lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(max(10, w-2)).Render(hintText)
 		composer = lipgloss.NewStyle().
@@ -765,6 +1235,65 @@ func (m Model) renderInspector(w, h int) string {
 		MaxHeight(h).
 		Padding(0, 1).
 		Render(strings.Join(lines, "\n"))
+}
+
+func dashboardCols(w int) int {
+	if w >= 112 {
+		return 3
+	}
+	if w >= 72 {
+		return 2
+	}
+	return 1
+}
+
+func joinWithGap(items []string, gap string) []string {
+	if len(items) <= 1 {
+		return items
+	}
+	out := make([]string, 0, len(items)*2-1)
+	for i, it := range items {
+		if i > 0 {
+			out = append(out, gap)
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func padLeftStyle(s string, w int, st lipgloss.Style) string {
+	tw := lipgloss.Width(s)
+	if tw >= w {
+		return st.Render(truncate(s, w))
+	}
+	return st.Render(strings.Repeat(" ", w-tw) + s)
+}
+
+func highlightFuzzy(text, query string, normal, match, bg lipgloss.Color) string {
+	_, idxs, ok := fuzzyMatch(text, query)
+	if !ok || len(idxs) == 0 {
+		return lipgloss.NewStyle().Background(bg).Foreground(normal).Bold(true).Render(text)
+	}
+	set := make(map[int]bool, len(idxs))
+	for _, i := range idxs {
+		set[i] = true
+	}
+	var b strings.Builder
+	for i, r := range []rune(text) {
+		if set[i] {
+			b.WriteString(lipgloss.NewStyle().Background(bg).Foreground(match).Bold(true).Render(string(r)))
+		} else {
+			b.WriteString(lipgloss.NewStyle().Background(bg).Foreground(normal).Bold(true).Render(string(r)))
+		}
+	}
+	return b.String()
+}
+
+func truncateANSI(s string, maxW int) string {
+	if lipgloss.Width(s) <= maxW {
+		return s
+	}
+	return lipgloss.NewStyle().MaxWidth(maxW).Render(s)
 }
 
 func wrapText(s string, width int) []string {

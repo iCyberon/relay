@@ -660,16 +660,47 @@ func (s *Store) ListRooms() ([]RoomSummary, error) {
 					lastAct = info.ModTime().UTC()
 				}
 			}
-			for _, p := range peers {
+			peerList := sortedPeers(peers)
+			needsAttn := false
+			for _, p := range peerList {
+				if p.Status == StatusPinged {
+					needsAttn = true
+				}
 				if p.LastSeen.After(lastAct) {
 					lastAct = p.LastSeen
 				}
 			}
+
+			var lastEv *Event
+			var recentTS []time.Time
+			if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0); err == nil && len(evs) > 0 {
+				tail := evs
+				if len(tail) > 40 {
+					tail = tail[len(tail)-40:]
+				}
+				evCopy := tail[len(tail)-1]
+				lastEv = &evCopy
+				if evCopy.Timestamp.After(lastAct) {
+					lastAct = evCopy.Timestamp
+				}
+				if evCopy.Type == EventTypeMsg && evCopy.Kind == KindQuestion {
+					needsAttn = true
+				}
+				recentTS = make([]time.Time, 0, len(tail))
+				for _, e := range tail {
+					recentTS = append(recentTS, e.Timestamp)
+				}
+			}
+
 			sum = RoomSummary{
-				Meta:         meta,
-				ActivePeers:  len(peers),
-				TotalEvents:  st.LastSeq,
-				LastActivity: lastAct,
+				Meta:             meta,
+				ActivePeers:      len(peerList),
+				TotalEvents:      st.LastSeq,
+				LastActivity:     lastAct,
+				Peers:            peerList,
+				LastEvent:        lastEv,
+				NeedsAttention:   needsAttn,
+				RecentTimestamps: recentTS,
 			}
 			return nil
 		})

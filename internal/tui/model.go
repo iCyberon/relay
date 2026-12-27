@@ -3,7 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
+	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,7 +17,19 @@ import (
 	"github.com/icyberon/relay/internal/store"
 )
 
+const (
+	viewRoom      = 0
+	viewDashboard = 1
+
+	logStyleSplit   = 0
+	logStyleGrouped = 1
+
+	kittyBannerBaseID = 10
+	kittyChartBaseID  = 20
+)
+
 type tickMsg time.Time
+type refreshTriggerMsg time.Time
 type refreshMsg struct {
 	rooms  []store.RoomSummary
 	peers  []store.Peer
@@ -26,17 +41,53 @@ type sendDoneMsg struct {
 	err error
 }
 
+type kittySlot struct {
+	baseID          int
+	activeID        int
+	pendingDeleteID int
+	pendingUpload   string
+	lastKey         string
+	lastEmit        time.Time
+}
+
+func (k *kittySlot) nextID() int {
+	if k.activeID == k.baseID {
+		return k.baseID + 1
+	}
+	return k.baseID
+}
+
+func (k *kittySlot) drainEscapes() string {
+	var b strings.Builder
+	if k.pendingDeleteID > 0 {
+		b.WriteString(KittyDeleteImage(k.pendingDeleteID))
+		k.pendingDeleteID = 0
+	}
+	if k.pendingUpload != "" {
+		b.WriteString(k.pendingUpload)
+		k.pendingUpload = ""
+	}
+	return b.String()
+}
+
 type Config struct {
-	Store       *store.Store
-	InitialRoom store.RoomMeta
-	DemoMode    bool
-	HasTarget   bool
+	Store          *store.Store
+	InitialRoom    store.RoomMeta
+	DemoMode       bool
+	HasTarget      bool
+	GraphicsMode   string
+	LogStyle       string
+	StartDashboard bool
 }
 
 type Model struct {
 	store     *store.Store
 	demoMode  bool
 	hasTarget bool
+
+	viewMode      int
+	logStyle      int
+	selectedPeers map[string]bool
 
 	rooms        []store.RoomSummary
 	activeIdx    int
@@ -46,21 +97,31 @@ type Model struct {
 	lastSeenSeq  int64
 	activityHist []float64
 
-	width      int
-	height     int
-	phase      float64
-	pulses     []SignalPulse
-	selected   int
-	autoFollow bool
-	scrollOff  int
+	width         int
+	height        int
+	phase         float64
+	pulses        []SignalPulse
+	selected      int
+	autoFollow    bool
+	scrollOff     int
 	filterMode    int
 	inspecting    bool
 	inspectScroll int
+
+	pickerOpen  bool
+	pickerInput textinput.Model
+	pickerIdx   int
+
+	dashSelected int
 
 	composing bool
 	input     textinput.Model
 	statusMsg string
 	statusErr bool
+
+	kittyEnabled bool
+	bannerSlot   kittySlot
+	chartSlot    kittySlot
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -75,18 +136,40 @@ func New(cfg Config) Model {
 	ti.Width = 60
 	ti.Prompt = " @human ▸ "
 
+	pi := textinput.New()
+	pi.Placeholder = "Search rooms by name, path, or active agent…"
+	pi.CharLimit = 120
+	pi.Width = 48
+	pi.Prompt = " ⌕ "
+
 	ctx, cancel := context.WithCancel(context.Background())
 
+	style := logStyleSplit
+	if strings.EqualFold(strings.TrimSpace(cfg.LogStyle), "grouped") {
+		style = logStyleGrouped
+	}
+	vm := viewRoom
+	if cfg.StartDashboard {
+		vm = viewDashboard
+	}
+
 	m := Model{
-		store:        cfg.Store,
-		demoMode:     cfg.DemoMode,
-		hasTarget:    cfg.HasTarget,
-		activeRoom:   cfg.InitialRoom,
-		activityHist: make([]float64, 28),
-		autoFollow:   true,
-		input:        ti,
-		ctx:          ctx,
-		cancel:       cancel,
+		store:         cfg.Store,
+		demoMode:      cfg.DemoMode,
+		hasTarget:     cfg.HasTarget,
+		viewMode:      vm,
+		logStyle:      style,
+		selectedPeers: make(map[string]bool),
+		activeRoom:    cfg.InitialRoom,
+		activityHist:  make([]float64, 28),
+		autoFollow:    true,
+		input:         ti,
+		pickerInput:   pi,
+		kittyEnabled:  DetectKittyGraphics(cfg.GraphicsMode),
+		bannerSlot:    kittySlot{baseID: kittyBannerBaseID},
+		chartSlot:     kittySlot{baseID: kittyChartBaseID},
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	if cfg.InitialRoom.ID != "" {
 		m.rooms = []store.RoomSummary{{Meta: cfg.InitialRoom}}
@@ -121,8 +204,6 @@ func pollTickCmd() tea.Cmd {
 		return refreshTriggerMsg(t)
 	})
 }
-
-type refreshTriggerMsg time.Time
 
 func (m Model) refreshCmd() tea.Cmd {
 	st := m.store
@@ -185,6 +266,69 @@ func (m Model) sendMessageCmd(raw string) tea.Cmd {
 	}
 }
 
+func (m *Model) syncKittyBanner() {
+	if !m.kittyEnabled {
+		return
+	}
+	cols := m.width
+	if cols <= 0 {
+		cols = 110
+	}
+	rows := 3
+	now := time.Now()
+	key := fmt.Sprintf("%dx%d:%s:%d:%d", cols, rows, m.activeRoom.ID, m.lastSeenSeq, len(m.pulses))
+	if m.bannerSlot.activeID > 0 && key == m.bannerSlot.lastKey && now.Sub(m.bannerSlot.lastEmit) < 450*time.Millisecond {
+		return
+	}
+	if m.bannerSlot.activeID > 0 && now.Sub(m.bannerSlot.lastEmit) < 450*time.Millisecond && strings.HasPrefix(key, fmt.Sprintf("%dx%d:%s:", cols, rows, m.activeRoom.ID)) {
+		return
+	}
+	pngBytes, err := RenderKittyBannerPNG(cols, rows, m.phase, m.pulses)
+	if err != nil {
+		return
+	}
+	oldID := m.bannerSlot.activeID
+	newID := m.bannerSlot.nextID()
+	m.bannerSlot.pendingUpload = KittyUploadVirtualPNG(pngBytes, newID, cols, rows)
+	if oldID > 0 {
+		m.bannerSlot.pendingDeleteID = oldID
+	}
+	m.bannerSlot.activeID = newID
+	m.bannerSlot.lastKey = key
+	m.bannerSlot.lastEmit = now
+}
+
+func (m *Model) syncKittyChart(cols, rows int, buckets []float64) {
+	if !m.kittyEnabled || cols < 8 || rows < 2 {
+		return
+	}
+	now := time.Now()
+	var sum float64
+	for _, b := range buckets {
+		sum += b
+	}
+	key := fmt.Sprintf("%dx%d:%.2f:%d", cols, rows, sum, len(m.rooms))
+	if m.chartSlot.activeID > 0 && key == m.chartSlot.lastKey {
+		return
+	}
+	if m.chartSlot.activeID > 0 && now.Sub(m.chartSlot.lastEmit) < 450*time.Millisecond {
+		return
+	}
+	pngBytes, err := RenderKittyActivityChartPNG(cols, rows, buckets)
+	if err != nil {
+		return
+	}
+	oldID := m.chartSlot.activeID
+	newID := m.chartSlot.nextID()
+	m.chartSlot.pendingUpload = KittyUploadVirtualPNG(pngBytes, newID, cols, rows)
+	if oldID > 0 {
+		m.chartSlot.pendingDeleteID = oldID
+	}
+	m.chartSlot.activeID = newID
+	m.chartSlot.lastKey = key
+	m.chartSlot.lastEmit = now
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -193,6 +337,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Width > 20 {
 			m.input.Width = msg.Width - 18
 		}
+		m.pickerInput.Width = max(20, min(60, msg.Width-18))
+		m.bannerSlot.lastKey = ""
+		m.chartSlot.lastKey = ""
+		m.syncKittyBanner()
 		return m, nil
 
 	case tickMsg:
@@ -207,6 +355,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pulses = next
 		if len(m.activityHist) > 0 {
 			m.activityHist[len(m.activityHist)-1] *= 0.965
+		}
+		if m.kittyEnabled && len(m.pulses) > 0 {
+			m.syncKittyBanner()
 		}
 		return m, animTickCmd()
 
@@ -258,6 +409,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if m.selected >= len(filtered) {
 			m.selected = max(0, len(filtered)-1)
 		}
+		if m.dashSelected >= len(m.rooms) {
+			m.dashSelected = max(0, len(m.rooms)-1)
+		}
+		m.syncKittyBanner()
+		if m.viewMode == viewDashboard {
+			buckets, _, _ := m.globalActivityBuckets(36)
+			chartW := max(20, m.width-6)
+			m.syncKittyChart(chartW, 4, buckets)
+		}
 		return m, nil
 
 	case sendDoneMsg:
@@ -277,9 +437,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
-			m.moveSelection(-3)
+			if m.pickerOpen {
+				if m.pickerIdx > 0 {
+					m.pickerIdx--
+				}
+			} else if m.viewMode == viewDashboard {
+				if m.dashSelected > 0 {
+					m.dashSelected--
+				}
+			} else {
+				m.moveSelection(-3)
+			}
 		case tea.MouseButtonWheelDown:
-			m.moveSelection(3)
+			if m.pickerOpen {
+				matches := m.filteredRooms()
+				if m.pickerIdx < len(matches)-1 {
+					m.pickerIdx++
+				}
+			} else if m.viewMode == viewDashboard {
+				if m.dashSelected < len(m.rooms)-1 {
+					m.dashSelected++
+				}
+			} else {
+				m.moveSelection(3)
+			}
+		case tea.MouseButtonLeft:
+			if msg.Action == tea.MouseActionPress {
+				return m, m.handleMouseClick(msg.X, msg.Y)
+			}
 		}
 		return m, nil
 
@@ -308,45 +493,90 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
-		switch msg.String() {
-		case "q", "ctrl+c":
+		if msg.String() == "ctrl+c" {
 			m.cancel()
 			return m, tea.Quit
+		}
+
+		if msg.String() == "ctrl+k" {
+			if m.pickerOpen {
+				m.closePicker()
+			} else {
+				m.openPicker()
+				return m, textinput.Blink
+			}
+			return m, nil
+		}
+
+		if m.pickerOpen {
+			matches := m.filteredRooms()
+			switch msg.String() {
+			case "esc":
+				m.closePicker()
+				return m, nil
+			case "up", "ctrl+p":
+				if m.pickerIdx > 0 {
+					m.pickerIdx--
+				}
+				return m, nil
+			case "down", "ctrl+n":
+				if m.pickerIdx < len(matches)-1 {
+					m.pickerIdx++
+				}
+				return m, nil
+			case "enter":
+				if len(matches) > 0 {
+					idx := clampInt(m.pickerIdx, 0, len(matches)-1)
+					m.switchRoom(matches[idx].Room.Meta)
+					m.viewMode = viewRoom
+					m.closePicker()
+					return m, m.refreshCmd()
+				}
+				m.closePicker()
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.pickerInput, cmd = m.pickerInput.Update(msg)
+			m.pickerIdx = 0
+			return m, cmd
+		}
+
+		switch msg.String() {
+		case "q":
+			m.cancel()
+			return m, tea.Quit
+		case "r":
+			m.openPicker()
+			return m, textinput.Blink
+		case "D":
+			m.toggleDashboard()
+			return m, m.refreshCmd()
+		case "d":
+			if m.viewMode == viewDashboard {
+				m.viewMode = viewRoom
+				return m, nil
+			}
 		case "esc":
 			if m.inspecting {
 				m.inspecting = false
 				m.inspectScroll = 0
 				return m, nil
 			}
-		case "i", "/":
-			if m.activeRoom.ID == "" {
-				m.statusMsg = "no active room"
-				m.statusErr = true
+			if m.viewMode == viewDashboard {
+				m.viewMode = viewRoom
 				return m, nil
 			}
-			m.composing = true
-			m.input.Focus()
-			return m, textinput.Blink
-		case "tab":
-			if len(m.rooms) > 1 {
-				m.activeIdx = (m.activeIdx + 1) % len(m.rooms)
-				m.switchRoom(m.rooms[m.activeIdx].Meta)
-				return m, m.refreshCmd()
+		case "i", "/":
+			if m.viewMode == viewRoom {
+				if m.activeRoom.ID == "" {
+					m.statusMsg = "no active room"
+					m.statusErr = true
+					return m, nil
+				}
+				m.composing = true
+				m.input.Focus()
+				return m, textinput.Blink
 			}
-		case "shift+tab":
-			if len(m.rooms) > 1 {
-				m.activeIdx = (m.activeIdx - 1 + len(m.rooms)) % len(m.rooms)
-				m.switchRoom(m.rooms[m.activeIdx].Meta)
-				return m, m.refreshCmd()
-			}
-		case "f":
-			m.filterMode = (m.filterMode + 1) % len(filterLabels)
-			filtered := m.filteredEvents()
-			m.selected = max(0, len(filtered)-1)
-			m.autoFollow = true
-			m.inspectScroll = 0
-			m.statusMsg = "filter: " + filterLabels[m.filterMode]
-			m.statusErr = false
 		case "p":
 			m.pulses = append(m.pulses, SignalPulse{
 				OriginX:   0.15 + rand.Float64()*0.70,
@@ -355,42 +585,317 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Color:     ColPhosphor,
 			})
 			m.bumpActivity(store.Event{Type: store.EventTypeMsg})
-		case "up", "k":
-			m.moveSelection(-1)
-		case "down", "j":
-			m.moveSelection(1)
-		case "pgup", "ctrl+u":
-			m.moveSelection(-8)
-		case "pgdown", "ctrl+d":
-			m.moveSelection(8)
-		case "[", "K":
-			if m.inspecting && m.inspectScroll > 0 {
-				m.inspectScroll = max(0, m.inspectScroll-3)
-			}
-		case "]", "J":
-			if m.inspecting {
-				m.inspectScroll += 3
-			}
-		case "g", "home":
-			if len(m.filteredEvents()) > 0 {
-				m.selected = 0
-				m.autoFollow = false
-				m.inspectScroll = 0
-			}
-		case "G", "end":
-			filtered := m.filteredEvents()
-			m.selected = max(0, len(filtered)-1)
-			m.autoFollow = true
-			m.scrollOff = 0
-			m.inspectScroll = 0
-		case "enter":
-			if len(m.filteredEvents()) > 0 {
-				m.inspecting = !m.inspecting
-				m.inspectScroll = 0
-			}
+			m.syncKittyBanner()
+		}
+
+		if m.viewMode == viewDashboard {
+			return m.updateDashboardKeys(msg)
+		}
+		return m.updateRoomKeys(msg)
+	}
+	return m, nil
+}
+
+func (m Model) updateDashboardKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	active, _ := m.splitRooms()
+	if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+		idx := int(k[0] - '1')
+		if idx < len(active) {
+			m.switchRoom(active[idx].Meta)
+			m.viewMode = viewRoom
+			return m, m.refreshCmd()
+		}
+		return m, nil
+	}
+	ordered := append(append([]store.RoomSummary{}, active...), m.idleRooms()...)
+	cols := dashboardCols(m.width)
+	switch k {
+	case "left", "h":
+		if m.dashSelected > 0 {
+			m.dashSelected--
+		}
+	case "right", "l":
+		if m.dashSelected < len(ordered)-1 {
+			m.dashSelected++
+		}
+	case "up", "k":
+		if m.dashSelected-cols >= 0 {
+			m.dashSelected -= cols
+		} else {
+			m.dashSelected = 0
+		}
+	case "down", "j":
+		if m.dashSelected+cols < len(ordered) {
+			m.dashSelected += cols
+		} else if len(ordered) > 0 {
+			m.dashSelected = len(ordered) - 1
+		}
+	case "enter":
+		if m.dashSelected >= 0 && m.dashSelected < len(ordered) {
+			m.switchRoom(ordered[m.dashSelected].Meta)
+			m.viewMode = viewRoom
+			return m, m.refreshCmd()
 		}
 	}
 	return m, nil
+}
+
+func (m Model) updateRoomKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+		idx := int(k[0] - '1')
+		if idx < len(m.peers) {
+			m.togglePeerFilter(m.peers[idx].ID)
+		}
+		return m, nil
+	}
+	switch k {
+	case "0":
+		if len(m.selectedPeers) > 0 {
+			m.selectedPeers = make(map[string]bool)
+			m.ensureValidSelection()
+			m.statusMsg = "peer filter cleared"
+			m.statusErr = false
+		}
+	case "v":
+		if m.logStyle == logStyleSplit {
+			m.logStyle = logStyleGrouped
+			m.statusMsg = "log view: grouped"
+		} else {
+			m.logStyle = logStyleSplit
+			m.statusMsg = "log view: split"
+		}
+		m.statusErr = false
+	case "tab":
+		if len(m.rooms) > 1 {
+			m.activeIdx = (m.activeIdx + 1) % len(m.rooms)
+			m.switchRoom(m.rooms[m.activeIdx].Meta)
+			return m, m.refreshCmd()
+		}
+	case "shift+tab":
+		if len(m.rooms) > 1 {
+			m.activeIdx = (m.activeIdx - 1 + len(m.rooms)) % len(m.rooms)
+			m.switchRoom(m.rooms[m.activeIdx].Meta)
+			return m, m.refreshCmd()
+		}
+	case "f":
+		m.filterMode = (m.filterMode + 1) % len(filterLabels)
+		m.ensureValidSelection()
+		m.autoFollow = true
+		m.inspectScroll = 0
+		m.statusMsg = "filter: " + filterLabels[m.filterMode]
+		m.statusErr = false
+	case "up", "k":
+		m.moveSelection(-1)
+	case "down", "j":
+		m.moveSelection(1)
+	case "pgup", "ctrl+u":
+		m.moveSelection(-8)
+	case "pgdown", "ctrl+d":
+		m.moveSelection(8)
+	case "[", "K":
+		if m.inspecting && m.inspectScroll > 0 {
+			m.inspectScroll = max(0, m.inspectScroll-3)
+		}
+	case "]", "J":
+		if m.inspecting {
+			m.inspectScroll += 3
+		}
+	case "g", "home":
+		if len(m.filteredEvents()) > 0 {
+			m.selected = 0
+			m.autoFollow = false
+			m.inspectScroll = 0
+		}
+	case "G", "end":
+		filtered := m.filteredEvents()
+		m.selected = max(0, len(filtered)-1)
+		m.autoFollow = true
+		m.scrollOff = 0
+		m.inspectScroll = 0
+	case "enter":
+		if len(m.filteredEvents()) > 0 {
+			m.inspecting = !m.inspecting
+			m.inspectScroll = 0
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) handleMouseClick(x, y int) tea.Cmd {
+	w := m.width
+	h := m.height
+	if w <= 0 {
+		w = 110
+	}
+	if h <= 0 {
+		h = 32
+	}
+
+	if m.pickerOpen {
+		boxW := min(72, w-6)
+		boxH := min(h-6, 22)
+		topY := max(0, (h-boxH)/2)
+		leftX := max(0, (w-boxW)/2)
+		if x < leftX || x >= leftX+boxW || y < topY || y >= topY+boxH {
+			m.closePicker()
+			return nil
+		}
+		listStartY := topY + 4
+		rel := y - listStartY
+		if rel >= 0 {
+			idx := rel / 2
+			matches := m.filteredRooms()
+			if idx >= 0 && idx < len(matches) {
+				m.switchRoom(matches[idx].Room.Meta)
+				m.viewMode = viewRoom
+				m.closePicker()
+				return m.refreshCmd()
+			}
+		}
+		return nil
+	}
+
+	if y == 3 {
+		if x < w/2 {
+			m.openPicker()
+			return textinput.Blink
+		}
+		m.toggleDashboard()
+		return m.refreshCmd()
+	}
+
+	headerH := 5
+	bodyY := y - headerH
+	if bodyY < 0 {
+		return nil
+	}
+
+	if m.viewMode == viewDashboard {
+		active, idle := m.splitRooms()
+		cols := dashboardCols(w)
+		gridTop := 10
+		if bodyY >= gridTop && len(active) > 0 {
+			cardH := 6
+			gridRows := (len(active) + cols - 1) / cols
+			relRow := (bodyY - gridTop) / cardH
+			if relRow >= 0 && relRow < gridRows {
+				colW := max(1, (w-2)/cols)
+				col := clampInt((x-1)/colW, 0, cols-1)
+				idx := relRow*cols + col
+				if idx < len(active) {
+					m.switchRoom(active[idx].Meta)
+					m.viewMode = viewRoom
+					return m.refreshCmd()
+				}
+			}
+			idleTop := gridTop + gridRows*cardH + 2
+			if bodyY >= idleTop && len(idle) > 0 {
+				idx := bodyY - idleTop
+				if idx >= 0 && idx < len(idle) {
+					m.switchRoom(idle[idx].Meta)
+					m.viewMode = viewRoom
+					return m.refreshCmd()
+				}
+			}
+		}
+		return nil
+	}
+
+	if w >= 86 {
+		leftW := clampInt(w*30/100, 28, 38)
+		if m.inspecting && len(m.filteredEvents()) > 0 {
+			if w >= 116 {
+				leftW = clampInt(w*24/100, 26, 32)
+			} else {
+				leftW = 0
+			}
+		}
+		if leftW > 0 && x < leftW {
+			peerY := bodyY - 3
+			if peerY >= 0 {
+				acc := 0
+				for _, p := range m.peers {
+					ch := peerCardLineCount(p)
+					if peerY >= acc && peerY < acc+ch {
+						m.togglePeerFilter(p.ID)
+						return nil
+					}
+					acc += ch
+				}
+			}
+			return nil
+		}
+	}
+
+	return nil
+}
+
+func (m *Model) openPicker() {
+	m.pickerOpen = true
+	m.pickerIdx = 0
+	m.pickerInput.SetValue("")
+	m.pickerInput.Focus()
+}
+
+func (m *Model) closePicker() {
+	m.pickerOpen = false
+	m.pickerInput.Blur()
+}
+
+func (m *Model) toggleDashboard() {
+	if m.viewMode == viewDashboard {
+		m.viewMode = viewRoom
+		return
+	}
+	m.viewMode = viewDashboard
+	m.inspecting = false
+	m.chartSlot.lastKey = ""
+	buckets, _, _ := m.globalActivityBuckets(36)
+	m.syncKittyChart(max(20, m.width-6), 4, buckets)
+}
+
+func (m *Model) togglePeerFilter(peerID string) {
+	if peerID == "" {
+		return
+	}
+	if m.selectedPeers[peerID] {
+		delete(m.selectedPeers, peerID)
+	} else {
+		m.selectedPeers[peerID] = true
+	}
+	m.ensureValidSelection()
+	m.inspectScroll = 0
+	h := "agent"
+	for _, p := range m.peers {
+		if p.ID == peerID {
+			h = p.Harness
+			break
+		}
+	}
+	m.pulses = append(m.pulses, SignalPulse{
+		OriginX:   0.2 + rand.Float64()*0.6,
+		Age:       0,
+		Intensity: 0.75,
+		Color:     harnessRGB(h),
+	})
+	m.syncKittyBanner()
+}
+
+func (m *Model) ensureValidSelection() {
+	filtered := m.filteredEvents()
+	if len(filtered) == 0 {
+		m.selected = 0
+		m.autoFollow = true
+		return
+	}
+	if m.selected >= len(filtered) {
+		m.selected = len(filtered) - 1
+	}
+	if m.selected < 0 {
+		m.selected = 0
+	}
 }
 
 func (m *Model) moveSelection(delta int) {
@@ -424,15 +929,19 @@ func (m *Model) switchRoom(room store.RoomMeta) {
 	m.events = nil
 	m.peers = nil
 	m.selected = 0
+	m.selectedPeers = make(map[string]bool)
 	m.autoFollow = true
 	m.scrollOff = 0
 	m.inspectScroll = 0
+	m.inspecting = false
 	m.pulses = append(m.pulses, SignalPulse{
 		OriginX:   0.5,
 		Age:       0,
 		Intensity: 0.9,
 		Color:     ColAmber,
 	})
+	m.bannerSlot.lastKey = ""
+	m.syncKittyBanner()
 }
 
 func (m *Model) spawnPulseForEvent(ev store.Event) {
@@ -506,32 +1015,181 @@ func (m *Model) recomputeActivity() {
 }
 
 func (m Model) filteredEvents() []store.Event {
+	var base []store.Event
 	switch m.filterMode {
 	case 1:
-		var out []store.Event
 		for _, ev := range m.events {
 			if ev.Type == store.EventTypeMsg {
-				out = append(out, ev)
+				base = append(base, ev)
 			}
 		}
-		return out
 	case 2:
-		var out []store.Event
 		for _, ev := range m.events {
 			if ev.Kind == store.KindQuestion || ev.Kind == store.KindHandoff || ev.Kind == store.KindDone {
-				out = append(out, ev)
+				base = append(base, ev)
 			}
 		}
-		return out
 	default:
-		return m.events
+		base = m.events
 	}
+	if len(m.selectedPeers) == 0 {
+		return base
+	}
+	out := make([]store.Event, 0, len(base))
+	for _, ev := range base {
+		if m.selectedPeers[ev.From] {
+			out = append(out, ev)
+			continue
+		}
+		if ev.To != "" && ev.To != "@all" && m.selectedPeers[ev.To] {
+			out = append(out, ev)
+			continue
+		}
+	}
+	return out
+}
+
+func (m Model) splitRooms() ([]store.RoomSummary, []store.RoomSummary) {
+	var active, idle []store.RoomSummary
+	for _, r := range m.rooms {
+		if r.ActivePeers > 0 {
+			active = append(active, r)
+		} else {
+			idle = append(idle, r)
+		}
+	}
+	return active, idle
+}
+
+func (m Model) idleRooms() []store.RoomSummary {
+	_, idle := m.splitRooms()
+	return idle
+}
+
+func (m Model) globalActivityBuckets(numBuckets int) ([]float64, int, int) {
+	if numBuckets < 4 {
+		numBuckets = 4
+	}
+	counts := make([]int, numBuckets)
+	now := time.Now()
+	window := 60 * time.Minute
+	totalMsgs := 0
+	for _, r := range m.rooms {
+		for _, ts := range r.RecentTimestamps {
+			age := now.Sub(ts)
+			if age < 0 || age > window {
+				continue
+			}
+			totalMsgs++
+			idx := numBuckets - 1 - int(float64(age)/float64(window)*float64(numBuckets))
+			idx = clampInt(idx, 0, numBuckets-1)
+			counts[idx]++
+		}
+	}
+	peak := 0
+	for _, c := range counts {
+		if c > peak {
+			peak = c
+		}
+	}
+	out := make([]float64, numBuckets)
+	for i, c := range counts {
+		if peak > 0 {
+			out[i] = math.Min(1.0, float64(c)/float64(peak))
+		} else {
+			out[i] = 0.06
+		}
+	}
+	return out, totalMsgs, peak
+}
+
+type pickerMatch struct {
+	Room  store.RoomSummary
+	Score int
+}
+
+func (m Model) filteredRooms() []pickerMatch {
+	q := strings.ToLower(strings.TrimSpace(m.pickerInput.Value()))
+	matches := make([]pickerMatch, 0, len(m.rooms))
+	for _, r := range m.rooms {
+		if q == "" {
+			bonus := 0
+			if r.ActivePeers > 0 {
+				bonus = 100
+			}
+			matches = append(matches, pickerMatch{Room: r, Score: bonus})
+			continue
+		}
+		score := 0
+		ok := false
+		if s, _, hit := fuzzyMatch(r.Meta.Name, q); hit {
+			score += s * 3
+			ok = true
+		}
+		if s, _, hit := fuzzyMatch(r.Meta.Dir, q); hit {
+			score += s
+			ok = true
+		}
+		for _, p := range r.Peers {
+			if strings.Contains(strings.ToLower(p.ID), q) || strings.Contains(strings.ToLower(p.Harness), q) {
+				score += 12
+				ok = true
+				break
+			}
+		}
+		if ok {
+			if r.ActivePeers > 0 {
+				score += 10
+			}
+			matches = append(matches, pickerMatch{Room: r, Score: score})
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Score != matches[j].Score {
+			return matches[i].Score > matches[j].Score
+		}
+		return matches[i].Room.LastActivity.After(matches[j].Room.LastActivity)
+	})
+	return matches
+}
+
+func fuzzyMatch(text, query string) (int, []int, bool) {
+	if query == "" {
+		return 1, nil, true
+	}
+	tr := []rune(strings.ToLower(text))
+	qr := []rune(strings.ToLower(query))
+	var idxs []int
+	qi := 0
+	score := 0
+	last := -2
+	for i, r := range tr {
+		if qi < len(qr) && r == qr[qi] {
+			score += 2
+			if i == last+1 {
+				score += 5
+			}
+			if i == 0 || tr[i-1] == '-' || tr[i-1] == '_' || tr[i-1] == '/' {
+				score += 4
+			}
+			idxs = append(idxs, i)
+			last = i
+			qi++
+		}
+	}
+	if qi != len(qr) {
+		return 0, nil, false
+	}
+	return score, idxs, true
 }
 
 func Run(cfg Config) error {
 	m := New(cfg)
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
+	if m.kittyEnabled {
+		_, _ = os.Stdout.WriteString(KittyDeleteAll())
+	}
 	m.cancel()
 	return err
 }
@@ -542,16 +1200,56 @@ func runDemoTraffic(ctx context.Context, st *store.Store, room store.RoomMeta) {
 	_, _ = st.Join(room, store.JoinRequest{Name: "antigravity", Harness: "antigravity", Model: "gemini-pro", Role: "UI & TUI", Replace: true})
 	_, _ = st.Join(room, store.JoinRequest{Name: "cursor", Harness: "cursor", Model: "sonnet-4", Role: "frontend & types", Replace: true})
 
+	extraActive := []struct {
+		meta store.RoomMeta
+		peer store.JoinRequest
+		msg  store.SendRequest
+	}{
+		{
+			meta: store.RoomMeta{ID: "room-payments-api", Name: "payments-api", Dir: "~/Work/payments-api"},
+			peer: store.JoinRequest{Name: "claude", Harness: "claude", Model: "opus-4", Role: "webhooks", Replace: true},
+			msg:  store.SendRequest{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindQuestion, Body: "Should Stripe webhook idempotency keys expire after 24h or 72h?"},
+		},
+		{
+			meta: store.RoomMeta{ID: "room-mobile-ios", Name: "mobile-ios", Dir: "~/Work/mobile-ios"},
+			peer: store.JoinRequest{Name: "antigravity", Harness: "antigravity", Model: "gemini-pro", Role: "SwiftUI", Replace: true},
+			msg:  store.SendRequest{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Regenerated Swift DTOs for expires_in countdown."},
+		},
+		{
+			meta: store.RoomMeta{ID: "room-infra-tf", Name: "infra-tf", Dir: "~/Work/infra-tf"},
+			peer: store.JoinRequest{Name: "pi", Harness: "pi", Model: "sonnet", Role: "terraform", Replace: true},
+			msg:  store.SendRequest{From: "pi", FromHarness: "pi", To: "@all", Kind: store.KindHandoff, Body: "Staging RDS parameter group diff ready for review."},
+		},
+	}
+	for _, r := range extraActive {
+		_, _ = st.Join(r.meta, r.peer)
+		_, _ = st.Send(r.meta, r.msg)
+	}
+
+	idle := []struct {
+		meta store.RoomMeta
+		body string
+	}{
+		{store.RoomMeta{ID: "room-analytics-etl", Name: "analytics-etl", Dir: "~/Work/analytics-etl"}, "Partition pruning benchmark +3.2x."},
+		{store.RoomMeta{ID: "room-docs-portal", Name: "docs-portal", Dir: "~/Work/docs-portal"}, "Published v2 API migration guide."},
+		{store.RoomMeta{ID: "room-sdk-go", Name: "sdk-go", Dir: "~/Work/sdk-go"}, "Context cancellation tests green."},
+		{store.RoomMeta{ID: "room-edge-proxy", Name: "edge-proxy", Dir: "~/Work/edge-proxy"}, "Rate limiter sliding window verified."},
+	}
+	for _, r := range idle {
+		_, _ = st.Send(r.meta, store.SendRequest{From: "claude", FromHarness: "claude", To: "@all", Kind: store.KindDone, NoReply: true, Body: r.body})
+		_, _ = st.Leave(r.meta, "claude")
+	}
+
 	script := []store.SendRequest{
 		{From: "claude", FromHarness: "claude", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Starting auth token rotation refactor across internal/auth."},
-		{From: "claude", FromHarness: "claude", To: "codex", Kind: store.KindHandoff, Attachments: []string{"internal/auth/jwt.go"}, Body: "Rotated signing keys to Ed25519 in jwt.go:42-98. Ready for race + expiry tests."},
+		{From: "claude", FromHarness: "claude", To: "codex", Kind: store.KindHandoff, Attachments: []string{"internal/auth/jwt.go"}, Body: "Rotated signing keys to Ed25519 in jwt.go:42-98.\nKey ID header added on every issued token.\nReady for race + expiry tests."},
 		{From: "cursor", FromHarness: "cursor", To: "claude", Kind: store.KindQuestion, Body: "Are we keeping expires_at as Unix seconds or ISO-8601 in the shared TS types?"},
 		{From: "claude", FromHarness: "claude", To: "cursor", Kind: store.KindAnswer, Body: "Keep Unix seconds plus expires_in for clock-skew-safe countdowns."},
 		{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindQuestion, ReplyTo: 5, Body: "Should expired refresh tokens return 401 or 403 for legacy mobile clients?"},
 		{From: "claude", FromHarness: "claude", To: "codex", Kind: store.KindAnswer, ReplyTo: 6, Body: "Return 401 with code=TOKEN_EXPIRED; legacy clients only retry on 401."},
 		{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Wired session expiry banner + phosphor pulse state in src/components/AuthGate.tsx."},
 		{From: "cursor", FromHarness: "cursor", To: "antigravity", Kind: store.KindHandoff, NoReply: true, Attachments: []string{"src/types/session.ts"}, Body: "Updated SessionDTO with expires_in: number in session.ts:14."},
-		{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindDone, ReplyTo: 7, NoReply: true, Attachments: []string{"internal/auth/jwt_test.go"}, Body: "All 28 auth tests pass with -race. Zero regressions."},
+		{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindDone, ReplyTo: 7, NoReply: true, Attachments: []string{"internal/auth/jwt_test.go"}, Body: "All 28 auth tests pass with -race.\n- Ed25519 sign/verify\n- 30s refresh grace window\n- Concurrent rotation under 32 goroutines\n- Legacy 401 contract\n- Clock skew handling\nZero regressions."},
 		{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindDone, NoReply: true, Body: "UI countdown synced and verified across desktop + mobile viewports."},
 	}
 

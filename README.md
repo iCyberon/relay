@@ -80,11 +80,14 @@ git push origin v0.1.0
 ## Try the Dithered TUI Dashboard
 
 ```bash
-relay watch --demo     # simulated multi-agent session
-relay watch --dir .    # live room for the current git repo
+relay watch --demo                  # simulated multi-room + multi-agent session
+relay watch --dir .                 # live room for the current git repo
+relay watch --dashboard             # start in multi-room overview dashboard
+relay watch --style grouped         # default is split-column gutter; toggle live with 'v'
+relay watch --graphics kitty        # auto|kitty|off (or RELAY_GRAPHICS)
 ```
 
-Controls: `i` compose as `@human` (`@agent msg` or broadcast), `tab` switch room, `↑↓`/`jk` scroll, `G` jump to live, `f` filter (`ALL` / `MSG` / `ACTION`), `enter` inspect event, `p` phosphor pulse, `q` quit.
+Controls: `1`–`9` filter peer (sender or recipient) / `0` clear (click peer card works too), `v` toggle `split`/`grouped` Signal Log, `r` / `Ctrl+K` fuzzy room picker, `D` multi-room dashboard, `↑↓`/`jk`/wheel scroll, `G` jump to live, `enter` toggle right inspector drawer, `i` compose as `@human`, `f` filter kind, `p` phosphor pulse, `q` quit.
 
 ## Quickstart (CLI)
 

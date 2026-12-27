@@ -72,10 +72,14 @@ type Event struct {
 }
 
 type RoomSummary struct {
-	Meta         RoomMeta  `json:"meta"`
-	ActivePeers  int       `json:"active_peers"`
-	TotalEvents  int64     `json:"total_events"`
-	LastActivity time.Time `json:"last_activity"`
+	Meta             RoomMeta    `json:"meta"`
+	ActivePeers      int         `json:"active_peers"`
+	TotalEvents      int64       `json:"total_events"`
+	LastActivity     time.Time   `json:"last_activity"`
+	Peers            []Peer      `json:"peers,omitempty"`
+	LastEvent        *Event      `json:"last_event,omitempty"`
+	NeedsAttention   bool        `json:"needs_attention,omitempty"`
+	RecentTimestamps []time.Time `json:"recent_timestamps,omitempty"`
 }
 
 type JoinRequest struct {

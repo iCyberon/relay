@@ -330,3 +330,31 @@ func TestMatchesPeerPingPong(t *testing.T) {
 		t.Fatal("expected direct pong to match target peer")
 	}
 }
+
+func TestListRoomsRichSummary(t *testing.T) {
+	st := New(t.TempDir())
+	room := RoomMeta{ID: "room-rich", Name: "rich", Dir: "/tmp/rich"}
+	if _, err := st.Join(room, JoinRequest{Name: "claude", Harness: "claude", Model: "opus"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Send(room, SendRequest{From: "claude", To: "codex", Kind: KindQuestion, Body: "ready to merge?"}); err != nil {
+		t.Fatal(err)
+	}
+	rooms, err := st.ListRooms()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rooms) != 1 {
+		t.Fatalf("expected 1 room, got %d", len(rooms))
+	}
+	r := rooms[0]
+	if len(r.Peers) != 1 || r.LastEvent == nil || r.LastEvent.Body != "ready to merge?" {
+		t.Fatalf("unexpected rich summary: %+v", r)
+	}
+	if !r.NeedsAttention {
+		t.Fatal("expected NeedsAttention=true for open question")
+	}
+	if len(r.RecentTimestamps) != 2 {
+		t.Fatalf("expected 2 recent timestamps, got %d", len(r.RecentTimestamps))
+	}
+}

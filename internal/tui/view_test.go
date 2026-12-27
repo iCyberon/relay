@@ -28,8 +28,9 @@ func TestWrapText(t *testing.T) {
 func TestSidebarPinnedAndHeightsClampedOnScroll(t *testing.T) {
 	now := time.Now()
 	m := New(Config{
-		Store:       store.New(t.TempDir()),
-		InitialRoom: store.RoomMeta{ID: "room-test", Name: "test"},
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-test", Name: "test"},
+		GraphicsMode: "off",
 	})
 	m.width = 120
 	m.height = 36
@@ -133,11 +134,12 @@ func TestSidebarPinnedAndHeightsClampedOnScroll(t *testing.T) {
 	}
 }
 
-func TestLongRoomSelectionAlwaysVisible(t *testing.T) {
+func TestLongRoomSelectionBothLogStyles(t *testing.T) {
 	now := time.Now()
 	m := New(Config{
-		Store:       store.New(t.TempDir()),
-		InitialRoom: store.RoomMeta{ID: "room-long", Name: "long"},
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-long", Name: "long"},
+		GraphicsMode: "off",
 	})
 	for i := 1; i <= 150; i++ {
 		ev := store.Event{
@@ -161,46 +163,211 @@ func TestLongRoomSelectionAlwaysVisible(t *testing.T) {
 	}
 	m.lastSeenSeq = 150
 
-	for _, sz := range [][2]int{{120, 30}, {100, 22}, {80, 18}} {
+	for _, styleName := range []string{"split", "grouped"} {
+		if styleName == "grouped" {
+			next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+			m = next.(Model)
+			if m.logStyle != logStyleGrouped {
+				t.Fatal("expected v to toggle to grouped style")
+			}
+		}
+		for _, sz := range [][2]int{{120, 30}, {100, 22}, {80, 18}} {
+			m.width = sz[0]
+			m.height = sz[1]
+			bodyH := max(6, sz[1]-lipgloss.Height(m.renderHeader(sz[0]))-lipgloss.Height(m.renderFooter(sz[0])))
+			feedW := sz[0]
+			var leftBefore string
+			leftW := 0
+			if sz[0] >= 86 {
+				leftW = clampInt(sz[0]*30/100, 28, 38)
+				feedW = sz[0] - leftW - 1
+				leftBefore = m.renderSidebar(leftW, bodyH)
+			}
+
+			for idx := len(m.events) - 1; idx >= 0; idx -= 10 {
+				m.selected = idx
+				m.autoFollow = idx == len(m.events)-1
+				view := m.View()
+				if got := lipgloss.Height(view); got > sz[1] {
+					t.Fatalf("[%s] View height %d > %d at %dx%d idx=%d", styleName, got, sz[1], sz[0], sz[1], idx)
+				}
+				feed := m.renderFeed(feedW, bodyH)
+				wantSeq := fmt.Sprintf("#%d", m.events[idx].Seq)
+				if m.events[idx].Type == store.EventTypeMsg && styleName == "split" {
+					wantSeq = fmt.Sprintf("#%02d", m.events[idx].Seq)
+				}
+				if !strings.Contains(feed, wantSeq) {
+					t.Fatalf("[%s] selected %s not visible at %dx%d (idx=%d)", styleName, wantSeq, sz[0], sz[1], idx)
+				}
+				if !strings.Contains(feed, "┃") {
+					t.Fatalf("[%s] selection rail missing at %dx%d (idx=%d)", styleName, sz[0], sz[1], idx)
+				}
+				if leftW > 0 && m.renderSidebar(leftW, bodyH) != leftBefore {
+					t.Fatalf("[%s] sidebar shifted at %dx%d idx=%d", styleName, sz[0], sz[1], idx)
+				}
+			}
+		}
+	}
+}
+
+func TestPeerFilteringKeysAndMouse(t *testing.T) {
+	now := time.Now()
+	m := New(Config{
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-pf", Name: "pf"},
+		GraphicsMode: "off",
+	})
+	m.width = 120
+	m.height = 32
+	m.peers = []store.Peer{
+		{ID: "claude", Harness: "claude", Model: "opus", Status: store.StatusActive, LastSeen: now},
+		{ID: "codex", Harness: "codex", Model: "gpt-5", Status: store.StatusActive, LastSeen: now},
+		{ID: "cursor", Harness: "cursor", Model: "sonnet", Status: store.StatusActive, LastSeen: now},
+	}
+	m.events = []store.Event{
+		{Seq: 1, Timestamp: now, Type: store.EventTypeMsg, From: "claude", FromHarness: "claude", To: "codex", Body: "c to x"},
+		{Seq: 2, Timestamp: now, Type: store.EventTypeMsg, From: "cursor", FromHarness: "cursor", To: "claude", Body: "cur to c"},
+		{Seq: 3, Timestamp: now, Type: store.EventTypeMsg, From: "codex", FromHarness: "codex", To: "cursor", Body: "x to cur"},
+	}
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m = next.(Model)
+	got := m.filteredEvents()
+	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 {
+		t.Fatalf("expected peer filter 'claude' to match sender OR recipient (seq 1,2), got %+v", got)
+	}
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	m = next.(Model)
+	if len(m.filteredEvents()) != 3 {
+		t.Fatalf("expected 0 to clear peer filter, got %d", len(m.filteredEvents()))
+	}
+
+	next, _ = m.Update(tea.MouseMsg{X: 10, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m = next.(Model)
+	if !m.selectedPeers["claude"] {
+		t.Fatalf("expected clicking peer card 1 to toggle claude filter, got %+v", m.selectedPeers)
+	}
+}
+
+func TestRoomPickerFuzzyAndSwitch(t *testing.T) {
+	now := time.Now()
+	m := New(Config{
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-0", Name: "alpha"},
+		GraphicsMode: "off",
+	})
+	m.width = 120
+	m.height = 32
+	for i := 0; i < 22; i++ {
+		name := fmt.Sprintf("service-%02d", i)
+		if i == 15 {
+			name = "payments-api"
+		}
+		peers := []store.Peer{}
+		if i == 15 || i == 2 {
+			peers = []store.Peer{{ID: "pi", Harness: "pi", Status: store.StatusActive}}
+		}
+		m.rooms = append(m.rooms, store.RoomSummary{
+			Meta:         store.RoomMeta{ID: fmt.Sprintf("room-%d", i), Name: name, Dir: "~/Work/" + name},
+			ActivePeers:  len(peers),
+			Peers:        peers,
+			TotalEvents:  int64(i * 3),
+			LastActivity: now.Add(-time.Duration(i) * time.Minute),
+		})
+	}
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(Model)
+	if !m.pickerOpen {
+		t.Fatal("expected r to open room picker")
+	}
+
+	for _, ch := range "pymnt" {
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{ch}})
+		m = next.(Model)
+	}
+	matches := m.filteredRooms()
+	if len(matches) == 0 || matches[0].Room.Meta.Name != "payments-api" {
+		t.Fatalf("expected fuzzy match 'payments-api', got %+v", matches)
+	}
+	if got := lipgloss.Height(m.View()); got > m.height {
+		t.Fatalf("picker view height %d > %d", got, m.height)
+	}
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.pickerOpen || m.activeRoom.Name != "payments-api" {
+		t.Fatalf("expected Enter to switch to payments-api and close picker, got open=%v room=%s", m.pickerOpen, m.activeRoom.Name)
+	}
+}
+
+func TestDashboardViewAndQuickJump(t *testing.T) {
+	now := time.Now()
+	m := New(Config{
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-a", Name: "alpha"},
+		GraphicsMode: "off",
+	})
+	m.rooms = []store.RoomSummary{
+		{
+			Meta:             store.RoomMeta{ID: "room-a", Name: "alpha", Dir: "~/Work/alpha"},
+			ActivePeers:      2,
+			Peers:            []store.Peer{{ID: "claude", Harness: "claude", Status: store.StatusActive}, {ID: "codex", Harness: "codex", Status: store.StatusWaiting}},
+			TotalEvents:      12,
+			LastActivity:     now,
+			NeedsAttention:   true,
+			LastEvent:        &store.Event{From: "claude", Body: "open question?"},
+			RecentTimestamps: []time.Time{now.Add(-5 * time.Minute), now.Add(-2 * time.Minute), now},
+		},
+		{
+			Meta:         store.RoomMeta{ID: "room-b", Name: "beta", Dir: "~/Work/beta"},
+			ActivePeers:  1,
+			Peers:        []store.Peer{{ID: "pi", Harness: "pi", Status: store.StatusActive}},
+			TotalEvents:  5,
+			LastActivity: now.Add(-time.Minute),
+			LastEvent:    &store.Event{From: "pi", Body: "refactoring"},
+		},
+		{
+			Meta:         store.RoomMeta{ID: "room-c", Name: "gamma", Dir: "~/Work/gamma"},
+			ActivePeers:  0,
+			TotalEvents:  8,
+			LastActivity: now.Add(-2 * time.Hour),
+			LastEvent:    &store.Event{From: "codex", Body: "done"},
+		},
+	}
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'D'}})
+	m = next.(Model)
+	if m.viewMode != viewDashboard {
+		t.Fatal("expected D to open dashboard")
+	}
+
+	for _, sz := range [][2]int{{130, 36}, {100, 24}, {80, 20}} {
 		m.width = sz[0]
 		m.height = sz[1]
-		bodyH := max(6, sz[1]-lipgloss.Height(m.renderHeader(sz[0]))-lipgloss.Height(m.renderFooter(sz[0])))
-		feedW := sz[0]
-		var leftBefore string
-		leftW := 0
-		if sz[0] >= 86 {
-			leftW = clampInt(sz[0]*30/100, 28, 38)
-			feedW = sz[0] - leftW - 1
-			leftBefore = m.renderSidebar(leftW, bodyH)
+		view := m.View()
+		if got := lipgloss.Height(view); got > sz[1] {
+			t.Fatalf("dashboard height %d > %d at %dx%d", got, sz[1], sz[0], sz[1])
 		}
+		if !strings.Contains(view, "GLOBAL ACTIVITY") {
+			t.Fatalf("expected GLOBAL ACTIVITY chart in dashboard at %dx%d", sz[0], sz[1])
+		}
+	}
 
-		for idx := len(m.events) - 1; idx >= 0; idx -= 5 {
-			m.selected = idx
-			m.autoFollow = idx == len(m.events)-1
-			view := m.View()
-			if got := lipgloss.Height(view); got > sz[1] {
-				t.Fatalf("View height %d > %d at %dx%d idx=%d", got, sz[1], sz[0], sz[1], idx)
-			}
-			feed := m.renderFeed(feedW, bodyH)
-			wantSeq := fmt.Sprintf("#%03d", m.events[idx].Seq)
-			if !strings.Contains(feed, wantSeq) {
-				t.Fatalf("selected %s not visible at %dx%d (idx=%d)", wantSeq, sz[0], sz[1], idx)
-			}
-			if !strings.Contains(feed, "┃") {
-				t.Fatalf("selection rail missing at %dx%d (idx=%d)", sz[0], sz[1], idx)
-			}
-			if leftW > 0 && m.renderSidebar(leftW, bodyH) != leftBefore {
-				t.Fatalf("sidebar shifted at %dx%d idx=%d", sz[0], sz[1], idx)
-			}
-		}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	m = next.(Model)
+	if m.viewMode != viewRoom || m.activeRoom.Name != "beta" {
+		t.Fatalf("expected 2 to jump to beta room, got mode=%d room=%s", m.viewMode, m.activeRoom.Name)
 	}
 }
 
 func TestInspectorDrawerAndArrowNavigation(t *testing.T) {
 	now := time.Now()
 	m := New(Config{
-		Store:       store.New(t.TempDir()),
-		InitialRoom: store.RoomMeta{ID: "room-insp", Name: "insp"},
+		Store:        store.New(t.TempDir()),
+		InitialRoom:  store.RoomMeta{ID: "room-insp", Name: "insp"},
+		GraphicsMode: "off",
 	})
 
 	longLines := make([]string, 0, 24)

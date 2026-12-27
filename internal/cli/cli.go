@@ -121,9 +121,13 @@ func writeJSON(w io.Writer, v any) {
 func cmdWatch(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("watch", stderr)
 	var cf commonFlags
-	var demo bool
+	var demo, startDash bool
+	var graphicsMode, logStyle string
 	addCommonFlags(fs, &cf)
 	fs.BoolVar(&demo, "demo", false, "launch TUI with simulated multi-agent traffic in an isolated temp store")
+	fs.StringVar(&graphicsMode, "graphics", "auto", "graphics mode: auto|kitty|off")
+	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
+	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
 	if err := fs.Parse(args); err != nil {
 		return ExitErr
 	}
@@ -160,10 +164,13 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := tui.Run(tui.Config{
-		Store:       st,
-		InitialRoom: room,
-		DemoMode:    demo,
-		HasTarget:   hasTarget,
+		Store:          st,
+		InitialRoom:    room,
+		DemoMode:       demo,
+		HasTarget:      hasTarget,
+		GraphicsMode:   graphicsMode,
+		LogStyle:       logStyle,
+		StartDashboard: startDash,
 	}); err != nil {
 		fmt.Fprintf(stderr, "relay watch: %v\n", err)
 		return ExitErr
@@ -910,7 +917,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `relay — daemonless multi-agent messaging hub for Claude Code, Codex CLI & Antigravity
 
 Usage:
-  relay [watch] [--demo] [--room <slug>|--dir <path>]   Launch Phosphor CRT dithered TUI dashboard
+  relay [watch] [--demo] [--dashboard] [--style split|grouped] [--graphics auto|kitty|off]
   relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster + cursor
   relay leave --as <id>                                 Leave a room
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)
