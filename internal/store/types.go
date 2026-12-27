@@ -13,6 +13,8 @@ const (
 	EventTypeMsg        = "msg"
 	EventTypePeerJoined = "peer.joined"
 	EventTypePeerLeft   = "peer.left"
+	EventTypePeerPing   = "peer.ping"
+	EventTypePeerPong   = "peer.pong"
 	EventTypeStatus     = "status"
 )
 
@@ -29,6 +31,7 @@ const (
 	StatusActive  = "active"
 	StatusWaiting = "waiting"
 	StatusIdle    = "idle"
+	StatusPinged  = "pinged"
 )
 
 type RoomMeta struct {
@@ -39,16 +42,18 @@ type RoomMeta struct {
 }
 
 type Peer struct {
-	ID       string    `json:"id"`
-	Harness  string    `json:"harness"`
-	Model    string    `json:"model,omitempty"`
-	Role     string    `json:"role,omitempty"`
-	Dir      string    `json:"dir,omitempty"`
-	Status   string    `json:"status"`
-	WaitPID  int       `json:"wait_pid,omitempty"`
-	JoinedAt time.Time `json:"joined_at"`
-	LastSeen time.Time `json:"last_seen"`
-	LastSeq  int64     `json:"last_seq"`
+	ID         string    `json:"id"`
+	Harness    string    `json:"harness"`
+	Model      string    `json:"model,omitempty"`
+	Role       string    `json:"role,omitempty"`
+	Dir        string    `json:"dir,omitempty"`
+	Status     string    `json:"status"`
+	WaitPID    int       `json:"wait_pid,omitempty"`
+	JoinedAt   time.Time `json:"joined_at"`
+	LastSeen   time.Time `json:"last_seen"`
+	LastSeq    int64     `json:"last_seq"`
+	PingSentAt time.Time `json:"ping_sent_at,omitempty"`
+	PingSeq    int64     `json:"ping_seq,omitempty"`
 }
 
 type Event struct {

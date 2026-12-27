@@ -29,6 +29,24 @@ func DefaultPeerTTL() time.Duration {
 	return 15 * time.Minute
 }
 
+func DefaultPingAfter() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("RELAY_PING_AFTER")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 10 * time.Minute
+}
+
+func DefaultPingGrace() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("RELAY_PING_GRACE")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 5 * time.Minute
+}
+
 func ResolveRoom(roomFlag, dirFlag string) (RoomMeta, error) {
 	roomFlag = strings.TrimSpace(roomFlag)
 	if roomFlag != "" {

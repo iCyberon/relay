@@ -49,6 +49,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLeave(rest, stdout, stderr)
 	case "send", "msg":
 		return cmdSend(rest, stdin, stdout, stderr)
+	case "ping":
+		return cmdPing(rest, stdout, stderr)
+	case "pong", "heartbeat":
+		return cmdPong(rest, stdout, stderr)
 	case "wait":
 		return cmdWait(rest, stdout, stderr)
 	case "inbox":
@@ -331,6 +335,68 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return ExitOK
 }
 
+func cmdPing(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("ping", stderr)
+	var cf commonFlags
+	var from string
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&from, "from", "human", "sender peer id")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	target := "@all"
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay ping: %v\n", err)
+		return ExitErr
+	}
+	ev, err := store.New(cf.storeDir).Ping(room, from, target)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay ping: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, ev)
+		return ExitOK
+	}
+	fmt.Fprintf(stdout, "ping seq=%d from=%s to=%s\n", ev.Seq, ev.From, ev.To)
+	return ExitOK
+}
+
+func cmdPong(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("pong", stderr)
+	var cf commonFlags
+	var as, note string
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&as, "as", "", "peer id responding alive")
+	fs.StringVar(&note, "note", "", "optional status note")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	if as == "" && fs.NArg() > 0 {
+		as = fs.Arg(0)
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay pong: %v\n", err)
+		return ExitErr
+	}
+	ev, err := store.New(cf.storeDir).Pong(room, as, note)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay pong: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, ev)
+		return ExitOK
+	}
+	fmt.Fprintf(stdout, "pong seq=%d from=%s to=%s: %s\n", ev.Seq, ev.From, ev.To, ev.Body)
+	return ExitOK
+}
+
 func cmdWait(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("wait", stderr)
 	var cf commonFlags
@@ -341,7 +407,7 @@ func cmdWait(args []string, stdout, stderr io.Writer) int {
 	addCommonFlags(fs, &cf)
 	fs.StringVar(&as, "as", "", "recipient peer id")
 	fs.Int64Var(&after, "after", -1, "return events strictly after this seq (-1 uses persisted cursor)")
-	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "max wait duration (0 disables timeout)")
+	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "max wait duration (0 disables timeout)")
 	fs.StringVar(&typesCSV, "types", "", "comma-separated event types filter")
 	fs.BoolVar(&includeSelf, "include-self", false, "include events emitted by --as")
 	if err := fs.Parse(args); err != nil {
@@ -803,7 +869,7 @@ func printEvents(w io.Writer, evs []store.Event) {
 	for _, ev := range evs {
 		ts := ev.Timestamp.Local().Format("15:04:05")
 		switch ev.Type {
-		case store.EventTypePeerJoined, store.EventTypePeerLeft:
+		case store.EventTypePeerJoined, store.EventTypePeerLeft, store.EventTypePeerPing, store.EventTypePeerPong:
 			fmt.Fprintf(w, "#%d [%s] (%s) %s\n", ev.Seq, ts, ev.Type, ev.Body)
 		default:
 			flags := ""
@@ -848,7 +914,9 @@ Usage:
   relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster + cursor
   relay leave --as <id>                                 Leave a room
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)
-  relay wait --as <id> [--after <seq>] [--timeout 5m]   Exit-on-event blocking wait (0=event, 124=timeout)
+  relay ping <target|@all> [--from <id>]                Ping idle peer(s) for liveness
+  relay pong --as <id> [--note "<status>"]              Respond alive and keep peer active
+  relay wait --as <id> [--after <seq>] [--timeout 10m]  Exit-on-event blocking wait (0=event, 124=timeout)
   relay inbox --as <id> [--peek] [--exit-if-unread]     Non-blocking unread check (2=unread with flag)
   relay who                                             List active peers
   relay log [--last 20]                                 Show recent room transcript

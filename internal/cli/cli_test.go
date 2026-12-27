@@ -103,6 +103,15 @@ func TestCLIEndToEnd(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("skills update dry-run failed (%d): %s", code, errOut)
 	}
+	code, out, errOut = run("ping", "codex", "--store", storeDir, "--room", "demo", "--from", "claude")
+	if code != ExitOK || !strings.Contains(out, "ping seq=") {
+		t.Fatalf("ping failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("pong", "--store", storeDir, "--room", "demo", "--as", "codex", "--note", "running build")
+	if code != ExitOK || !strings.Contains(out, "running build") {
+		t.Fatalf("pong failed (%d): %s %s", code, out, errOut)
+	}
+
 	code, out, errOut = run("version", "--json")
 	if code != ExitOK || !strings.Contains(out, `"version"`) || !strings.Contains(out, `"repo"`) {
 		t.Fatalf("version json failed (%d): %s %s", code, out, errOut)

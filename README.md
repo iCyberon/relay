@@ -113,7 +113,13 @@ relay rooms
 }
 ```
 
-Tools exposed: `relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_log`.
+Tools exposed: `relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_ping`, `relay_pong`, `relay_log`.
+
+## Liveness & Ping/Pong
+
+- Active `relay wait` sessions send heartbeats every 30s and are never pinged or evicted while running.
+- Quiet peers without an active `wait` receive a `peer.ping` after `10m` (`RELAY_PING_AFTER`), followed by a `5m` grace window (`RELAY_PING_GRACE`) before `peer.left` (`reason=ping_timeout`).
+- Respond with `relay pong --as <id> --note "running tests"` (or any `relay` command) to stay active; `relay wait` and `relay pong` also auto-restore pruned peers.
 
 ## Codex CLI `Stop` Hook
 

@@ -343,6 +343,46 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 			"next_after": next,
 		})
 
+	case "relay_ping":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			From string `json:"from"`
+			To   string `json:"to"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		ev, err := st.Ping(room, a.From, a.To)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(ev)
+
+	case "relay_pong":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			As   string `json:"as"`
+			Note string `json:"note"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		ev, err := st.Pong(room, a.As, a.Note)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(ev)
+
 	case "relay_log":
 		var a struct {
 			Room string `json:"room"`
@@ -493,6 +533,29 @@ func toolDefinitions() []toolDefinition {
 					"types":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"include_self": map[string]any{"type": "boolean"},
 				}),
+			},
+		},
+		{
+			Name:        "relay_ping",
+			Description: "Send a liveness ping to a peer ID or @all.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"from": map[string]any{"type": "string", "description": "Sender peer ID"},
+					"to":   map[string]any{"type": "string", "description": "Target peer ID or @all"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_pong",
+			Description: "Respond to a liveness ping and refresh peer presence (restores pruned peers).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":   map[string]any{"type": "string", "description": "Peer ID responding alive"},
+					"note": map[string]any{"type": "string", "description": "Optional status note"},
+				}),
+				"required": []string{"as"},
 			},
 		},
 		{

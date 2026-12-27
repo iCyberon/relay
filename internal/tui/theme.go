@@ -31,6 +31,7 @@ var (
 var (
 	HexObsidian  = lipgloss.Color("#080C0A")
 	HexSurface   = lipgloss.Color("#0D1410")
+	HexSelectBG  = lipgloss.Color("#14241C")
 	HexBorderDim = lipgloss.Color("#1E3A2C")
 	HexBorderAct = lipgloss.Color("#33FF99")
 	HexAmber     = lipgloss.Color("#FFB000")

@@ -66,6 +66,13 @@ func (s *Store) Wait(ctx context.Context, room RoomMeta, opts WaitOptions) ([]Ev
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
+	hbInterval := s.HeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = 30 * time.Second
+	}
+	hbTicker := time.NewTicker(hbInterval)
+	defer hbTicker.Stop()
+
 	var timeoutCh <-chan time.Time
 	if opts.Timeout > 0 {
 		timer := time.NewTimer(opts.Timeout)
@@ -84,6 +91,8 @@ func (s *Store) Wait(ctx context.Context, room RoomMeta, opts WaitOptions) ([]Ev
 				lastKnownSeq = lastSeq
 			}
 			return nil, lastKnownSeq, ErrTimeout
+		case <-hbTicker.C:
+			_ = s.heartbeatPeer(room, opts.As, pid)
 		case <-watchErrors:
 		case <-watchEvents:
 			matched, maxSeq, err := check()

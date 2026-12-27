@@ -33,8 +33,11 @@ type cursorState struct {
 }
 
 type Store struct {
-	BaseDir string
-	PeerTTL time.Duration
+	BaseDir           string
+	PeerTTL           time.Duration
+	PingAfter         time.Duration
+	PingGrace         time.Duration
+	HeartbeatInterval time.Duration
 }
 
 func New(baseDir string) *Store {
@@ -42,9 +45,38 @@ func New(baseDir string) *Store {
 		baseDir = DefaultStoreDir()
 	}
 	return &Store{
-		BaseDir: baseDir,
-		PeerTTL: DefaultPeerTTL(),
+		BaseDir:           baseDir,
+		PeerTTL:           DefaultPeerTTL(),
+		PingAfter:         DefaultPingAfter(),
+		PingGrace:         DefaultPingGrace(),
+		HeartbeatInterval: 30 * time.Second,
 	}
+}
+
+func (s *Store) livenessWindows() (time.Duration, time.Duration) {
+	defAfter := DefaultPingAfter()
+	defGrace := DefaultPingGrace()
+	defTTL := DefaultPeerTTL()
+	if s.PeerTTL > 0 && s.PeerTTL != defTTL && s.PingAfter == defAfter && s.PingGrace == defGrace {
+		after := s.PeerTTL * 2 / 3
+		grace := s.PeerTTL - after
+		if after <= 0 {
+			after = s.PeerTTL
+		}
+		if grace <= 0 {
+			grace = s.PeerTTL
+		}
+		return after, grace
+	}
+	after := s.PingAfter
+	if after <= 0 {
+		after = defAfter
+	}
+	grace := s.PingGrace
+	if grace <= 0 {
+		grace = defGrace
+	}
+	return after, grace
 }
 
 func (s *Store) RoomPath(roomID string) string {
@@ -156,22 +188,60 @@ func (s *Store) writeCursorLocked(roomPath, peerID string, seq int64) error {
 
 func (s *Store) prunePeersLocked(roomPath string, peers map[string]Peer, st *roomState, now time.Time) (bool, error) {
 	changed := false
-	ttl := s.PeerTTL
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
-	}
+	pingAfter, pingGrace := s.livenessWindows()
 
+	var pingIDs []string
 	var expiredIDs []string
 	for id, p := range peers {
-		if p.WaitPID > 0 && !isProcessAlive(p.WaitPID) {
+		if p.WaitPID > 0 && isProcessAlive(p.WaitPID) {
+			if p.Status != StatusWaiting || !p.PingSentAt.IsZero() || p.PingSeq != 0 || now.Sub(p.LastSeen) >= 15*time.Second {
+				p.LastSeen = now
+				p.Status = StatusWaiting
+				p.PingSentAt = time.Time{}
+				p.PingSeq = 0
+				peers[id] = p
+				changed = true
+			}
+			continue
+		}
+		if p.WaitPID > 0 {
 			p.WaitPID = 0
-			p.Status = StatusIdle
+			if p.Status == StatusWaiting {
+				p.Status = StatusIdle
+			}
 			peers[id] = p
 			changed = true
 		}
-		if !p.LastSeen.IsZero() && now.Sub(p.LastSeen) > ttl {
-			expiredIDs = append(expiredIDs, id)
+		if !p.PingSentAt.IsZero() {
+			if now.Sub(p.PingSentAt) >= pingGrace {
+				expiredIDs = append(expiredIDs, id)
+			}
+			continue
 		}
+		if !p.LastSeen.IsZero() && now.Sub(p.LastSeen) >= pingAfter {
+			pingIDs = append(pingIDs, id)
+		}
+	}
+
+	sort.Strings(pingIDs)
+	for _, id := range pingIDs {
+		p := peers[id]
+		ev, err := s.appendEventLocked(roomPath, st, Event{
+			Timestamp: now,
+			Type:      EventTypePeerPing,
+			From:      "relay",
+			To:        p.ID,
+			Body:      fmt.Sprintf("liveness ping for %s — run 'relay pong --as %s' or any command within %s", p.ID, p.ID, pingGrace.Round(time.Second)),
+			Meta:      map[string]string{"reason": "idle_check"},
+		})
+		if err != nil {
+			return changed, err
+		}
+		p.Status = StatusPinged
+		p.PingSentAt = now
+		p.PingSeq = ev.Seq
+		peers[id] = p
+		changed = true
 	}
 
 	sort.Strings(expiredIDs)
@@ -184,8 +254,8 @@ func (s *Store) prunePeersLocked(roomPath string, peers map[string]Peer, st *roo
 			Type:        EventTypePeerLeft,
 			From:        p.ID,
 			FromHarness: p.Harness,
-			Body:        fmt.Sprintf("%s timed out after %s", p.ID, ttl.Round(time.Second)),
-			Meta:        map[string]string{"reason": "timeout"},
+			Body:        fmt.Sprintf("%s timed out after no pong (%s)", p.ID, pingGrace.Round(time.Second)),
+			Meta:        map[string]string{"reason": "ping_timeout"},
 		})
 		if err != nil {
 			return changed, err
@@ -413,7 +483,9 @@ func (s *Store) Send(room RoomMeta, req SendRequest) (Event, error) {
 				hName = p.Harness
 			}
 			p.LastSeen = now
-			if p.Status == StatusIdle {
+			p.PingSentAt = time.Time{}
+			p.PingSeq = 0
+			if p.Status == StatusIdle || p.Status == StatusPinged {
 				p.Status = StatusActive
 			}
 		}
@@ -538,6 +610,11 @@ func (s *Store) Inbox(room RoomMeta, opts InboxOptions) ([]Event, int64, error) 
 			if p, ok := peers[as]; ok {
 				p.LastSeen = time.Now().UTC()
 				p.LastSeq = nextSeq
+				p.PingSentAt = time.Time{}
+				p.PingSeq = 0
+				if p.Status == StatusIdle || p.Status == StatusPinged {
+					p.Status = StatusActive
+				}
 				peers[as] = p
 				if err := s.writePeersLocked(roomPath, peers); err != nil {
 					return err
@@ -616,12 +693,252 @@ func MatchesPeer(ev Event, as string, types []string, includeSelf bool) bool {
 	if len(types) > 0 && !slices.Contains(types, ev.Type) {
 		return false
 	}
-	if ev.Type == EventTypeMsg {
+	switch ev.Type {
+	case EventTypeMsg:
 		if as != "" && ev.To != as && ev.To != "@all" {
+			return false
+		}
+	case EventTypePeerPing:
+		if as != "" && ev.To != as && ev.To != "@all" {
+			return false
+		}
+	case EventTypePeerPong:
+		if as != "" && ev.To != as {
 			return false
 		}
 	}
 	return true
+}
+
+func (s *Store) Ping(room RoomMeta, from, target string) (Event, error) {
+	from = sanitizePeerID(from)
+	if from == "" {
+		from = "human"
+	}
+	to := strings.TrimSpace(target)
+	if to == "" || strings.EqualFold(to, "all") || strings.EqualFold(to, "@all") {
+		to = "@all"
+	} else {
+		to = sanitizePeerID(strings.TrimPrefix(to, "@"))
+		if to == "" {
+			return Event{}, fmt.Errorf("invalid target %q", target)
+		}
+	}
+
+	var out Event
+	roomPath := s.RoomPath(room.ID)
+	err := withRoomLock(roomPath, func() error {
+		if _, err := s.ensureMetaLocked(roomPath, room); err != nil {
+			return err
+		}
+		st := s.readStateLocked(roomPath)
+		peers := s.readPeersLocked(roomPath)
+		now := time.Now().UTC()
+
+		fromHarness := ""
+		if p, ok := peers[from]; ok {
+			fromHarness = p.Harness
+			p.LastSeen = now
+			p.PingSentAt = time.Time{}
+			p.PingSeq = 0
+			if p.Status == StatusIdle || p.Status == StatusPinged {
+				p.Status = StatusActive
+			}
+			peers[from] = p
+		} else if from == "human" {
+			fromHarness = "human"
+		}
+
+		ev, err := s.appendEventLocked(roomPath, &st, Event{
+			Timestamp:   now,
+			Type:        EventTypePeerPing,
+			From:        from,
+			FromHarness: fromHarness,
+			To:          to,
+			Body:        fmt.Sprintf("ping %s", to),
+			Meta:        map[string]string{"reason": "manual"},
+		})
+		if err != nil {
+			return err
+		}
+
+		for id, p := range peers {
+			if to != "@all" && id != to {
+				continue
+			}
+			if id == from {
+				continue
+			}
+			if p.WaitPID > 0 && isProcessAlive(p.WaitPID) {
+				continue
+			}
+			p.Status = StatusPinged
+			p.PingSentAt = now
+			p.PingSeq = ev.Seq
+			peers[id] = p
+		}
+		if err := s.writePeersLocked(roomPath, peers); err != nil {
+			return err
+		}
+		out = ev
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) Pong(room RoomMeta, peerID, note string) (Event, error) {
+	peerID = sanitizePeerID(peerID)
+	if peerID == "" {
+		return Event{}, errors.New("peer id is required")
+	}
+	note = strings.TrimSpace(note)
+	if note == "" {
+		note = "alive"
+	}
+
+	var out Event
+	roomPath := s.RoomPath(room.ID)
+	err := withRoomLock(roomPath, func() error {
+		meta, err := s.ensureMetaLocked(roomPath, room)
+		if err != nil {
+			return err
+		}
+		st := s.readStateLocked(roomPath)
+		peers := s.readPeersLocked(roomPath)
+		now := time.Now().UTC()
+
+		p, ok := peers[peerID]
+		if !ok {
+			p, err = s.restorePeerLocked(roomPath, meta, &st, peerID, now)
+			if err != nil {
+				return err
+			}
+		}
+
+		replyTo := "@all"
+		if p.PingSeq > 0 {
+			if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), p.PingSeq-1); err == nil {
+				for _, e := range evs {
+					if e.Seq == p.PingSeq && e.Type == EventTypePeerPing && e.From != "" && e.From != "relay" {
+						replyTo = e.From
+						break
+					}
+				}
+			}
+		}
+
+		var replySeq int64
+		if p.PingSeq > 0 {
+			replySeq = p.PingSeq
+		}
+		p.LastSeen = now
+		p.PingSentAt = time.Time{}
+		p.PingSeq = 0
+		if p.WaitPID > 0 && isProcessAlive(p.WaitPID) {
+			p.Status = StatusWaiting
+		} else {
+			p.Status = StatusActive
+		}
+
+		ev, err := s.appendEventLocked(roomPath, &st, Event{
+			Timestamp:   now,
+			Type:        EventTypePeerPong,
+			From:        p.ID,
+			FromHarness: p.Harness,
+			To:          replyTo,
+			ReplyTo:     replySeq,
+			Body:        note,
+		})
+		if err != nil {
+			return err
+		}
+		p.LastSeq = ev.Seq
+		peers[p.ID] = p
+		if err := s.writePeersLocked(roomPath, peers); err != nil {
+			return err
+		}
+		out = ev
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState, peerID string, now time.Time) (Peer, error) {
+	harnessName := "agent"
+	model := ""
+	role := ""
+	if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0); err == nil {
+		for i := len(evs) - 1; i >= 0; i-- {
+			e := evs[i]
+			if e.Type == EventTypePeerJoined && e.From == peerID {
+				if e.FromHarness != "" {
+					harnessName = e.FromHarness
+				} else if h := e.Meta["harness"]; h != "" {
+					harnessName = h
+				}
+				model = e.Meta["model"]
+				role = e.Meta["role"]
+				break
+			}
+		}
+	}
+
+	p := Peer{
+		ID:       peerID,
+		Harness:  harnessName,
+		Model:    model,
+		Role:     role,
+		Dir:      meta.Dir,
+		Status:   StatusActive,
+		JoinedAt: now,
+		LastSeen: now,
+		LastSeq:  st.LastSeq,
+	}
+	metaMap := map[string]string{"harness": p.Harness, "rejoined": "true"}
+	if p.Model != "" {
+		metaMap["model"] = p.Model
+	}
+	if p.Role != "" {
+		metaMap["role"] = p.Role
+	}
+	ev, err := s.appendEventLocked(roomPath, st, Event{
+		Timestamp:   now,
+		Type:        EventTypePeerJoined,
+		From:        p.ID,
+		FromHarness: p.Harness,
+		Body:        fmt.Sprintf("%s rejoined (%s)", p.ID, p.Harness),
+		Meta:        metaMap,
+	})
+	if err != nil {
+		return Peer{}, err
+	}
+	p.LastSeq = ev.Seq
+	return p, nil
+}
+
+func (s *Store) heartbeatPeer(room RoomMeta, peerID string, pid int) error {
+	peerID = sanitizePeerID(peerID)
+	if peerID == "" {
+		return nil
+	}
+	roomPath := s.RoomPath(room.ID)
+	return withRoomLock(roomPath, func() error {
+		peers := s.readPeersLocked(roomPath)
+		p, ok := peers[peerID]
+		if !ok {
+			return nil
+		}
+		if p.WaitPID != 0 && p.WaitPID != pid {
+			return nil
+		}
+		p.LastSeen = time.Now().UTC()
+		p.WaitPID = pid
+		p.Status = StatusWaiting
+		p.PingSentAt = time.Time{}
+		p.PingSeq = 0
+		peers[peerID] = p
+		return s.writePeersLocked(roomPath, peers)
+	})
 }
 
 func (s *Store) setPeerWaiting(room RoomMeta, peerID string, pid int, waiting bool, newCursor int64) error {
@@ -631,20 +948,36 @@ func (s *Store) setPeerWaiting(room RoomMeta, peerID string, pid int, waiting bo
 	}
 	roomPath := s.RoomPath(room.ID)
 	return withRoomLock(roomPath, func() error {
+		meta, err := s.ensureMetaLocked(roomPath, room)
+		if err != nil {
+			return err
+		}
+		st := s.readStateLocked(roomPath)
 		peers := s.readPeersLocked(roomPath)
 		p, ok := peers[peerID]
 		now := time.Now().UTC()
+		if !ok && waiting {
+			p, err = s.restorePeerLocked(roomPath, meta, &st, peerID, now)
+			if err != nil {
+				return err
+			}
+			ok = true
+		}
 		if ok {
 			if waiting {
 				p.Status = StatusWaiting
 				p.WaitPID = pid
 				p.LastSeen = now
+				p.PingSentAt = time.Time{}
+				p.PingSeq = 0
 			} else {
 				if p.WaitPID == pid {
 					p.WaitPID = 0
 					p.Status = StatusActive
 				}
 				p.LastSeen = now
+				p.PingSentAt = time.Time{}
+				p.PingSeq = 0
 			}
 			if newCursor > p.LastSeq {
 				p.LastSeq = newCursor

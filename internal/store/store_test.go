@@ -207,28 +207,126 @@ func TestConcurrentSendSequentialSeq(t *testing.T) {
 	}
 }
 
-func TestStalePeerPruning(t *testing.T) {
+func TestStalePeerPingAndPruning(t *testing.T) {
 	st := New(t.TempDir())
-	st.PeerTTL = 30 * time.Millisecond
+	st.PingAfter = 35 * time.Millisecond
+	st.PingGrace = 45 * time.Millisecond
 	room := RoomMeta{ID: "ttl-room", Name: "ttl"}
 
-	if _, err := st.Join(room, JoinRequest{Name: "ghost", Harness: "codex"}); err != nil {
+	if _, err := st.Join(room, JoinRequest{Name: "ghost", Harness: "codex", Model: "gpt-5", Role: "tests"}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
+	time.Sleep(45 * time.Millisecond)
 	peers, _, err := st.Who(room)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(peers) != 0 {
-		t.Fatalf("expected ghost peer to be pruned, got %+v", peers)
+	if len(peers) != 1 || peers[0].Status != StatusPinged {
+		t.Fatalf("expected ghost to be pinged before prune, got %+v", peers)
 	}
-	evs, _, err := st.Log(room, 10)
+
+	if _, err := st.Pong(room, "ghost", "running tests"); err != nil {
+		t.Fatalf("pong: %v", err)
+	}
+	peers, _, err = st.Who(room)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 2 || evs[1].Type != EventTypePeerLeft || evs[1].Meta["reason"] != "timeout" {
-		t.Fatalf("expected peer.left timeout event, got %+v", evs)
+	if len(peers) != 1 || peers[0].Status != StatusActive {
+		t.Fatalf("expected ghost active after pong, got %+v", peers)
+	}
+
+	time.Sleep(45 * time.Millisecond)
+	peers, _, err = st.Who(room)
+	if err != nil || len(peers) != 1 || peers[0].Status != StatusPinged {
+		t.Fatalf("expected second ping after idle, got %+v err=%v", peers, err)
+	}
+
+	time.Sleep(55 * time.Millisecond)
+	peers, _, err = st.Who(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 0 {
+		t.Fatalf("expected ghost pruned after unanswered ping, got %+v", peers)
+	}
+	evs, _, err := st.Log(room, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := evs[len(evs)-1]
+	if last.Type != EventTypePeerLeft || last.Meta["reason"] != "ping_timeout" {
+		t.Fatalf("expected peer.left ping_timeout, got %+v", last)
+	}
+
+	if _, err := st.Pong(room, "ghost", "back online"); err != nil {
+		t.Fatalf("restore via pong: %v", err)
+	}
+	peers, _, err = st.Who(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || peers[0].Harness != "codex" || peers[0].Model != "gpt-5" || peers[0].Role != "tests" {
+		t.Fatalf("expected ghost restored with metadata, got %+v", peers)
+	}
+}
+
+func TestLiveWaitNeverPingedOrPruned(t *testing.T) {
+	st := New(t.TempDir())
+	st.PingAfter = 30 * time.Millisecond
+	st.PingGrace = 30 * time.Millisecond
+	st.HeartbeatInterval = 15 * time.Millisecond
+	room := RoomMeta{ID: "wait-alive-room", Name: "wait-alive"}
+
+	j, err := st.Join(room, JoinRequest{Name: "claude", Harness: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = st.Wait(ctx, room, WaitOptions{As: "claude", After: j.Cursor, Timeout: 250 * time.Millisecond})
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	peers, _, err := st.Who(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || peers[0].Status != StatusWaiting {
+		t.Fatalf("expected waiting peer to stay alive, got %+v", peers)
+	}
+	evs, _, err := st.Log(room, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Type == EventTypePeerPing || ev.Type == EventTypePeerLeft {
+			t.Fatalf("live waiting peer must not be pinged or evicted, saw %+v", ev)
+		}
+	}
+	cancel()
+	<-done
+}
+
+func TestMatchesPeerPingPong(t *testing.T) {
+	pingClaude := Event{Type: EventTypePeerPing, From: "relay", To: "claude"}
+	if !MatchesPeer(pingClaude, "claude", nil, false) {
+		t.Fatal("expected claude ping to match claude")
+	}
+	if MatchesPeer(pingClaude, "codex", nil, false) {
+		t.Fatal("expected claude ping not to match codex")
+	}
+	pongAll := Event{Type: EventTypePeerPong, From: "claude", To: "@all"}
+	if MatchesPeer(pongAll, "codex", nil, false) {
+		t.Fatal("expected broadcast pong not to wake unrelated peer")
+	}
+	pongDirect := Event{Type: EventTypePeerPong, From: "claude", To: "codex"}
+	if !MatchesPeer(pongDirect, "codex", nil, false) {
+		t.Fatal("expected direct pong to match target peer")
 	}
 }

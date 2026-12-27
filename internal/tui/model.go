@@ -53,8 +53,9 @@ type Model struct {
 	selected   int
 	autoFollow bool
 	scrollOff  int
-	filterMode int
-	inspecting bool
+	filterMode    int
+	inspecting    bool
+	inspectScroll int
 
 	composing bool
 	input     textinput.Model
@@ -270,6 +271,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spawnPulseForEvent(msg.ev)
 		return m, m.refreshCmd()
 
+	case tea.MouseMsg:
+		if m.composing {
+			return m, nil
+		}
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.moveSelection(-3)
+		case tea.MouseButtonWheelDown:
+			m.moveSelection(3)
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		if m.composing {
 			switch msg.String() {
@@ -295,22 +308,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
-		if m.inspecting {
-			switch msg.String() {
-			case "esc", "enter", "q":
-				m.inspecting = false
-				return m, nil
-			case "ctrl+c":
-				m.cancel()
-				return m, tea.Quit
-			}
-			return m, nil
-		}
-
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.cancel()
 			return m, tea.Quit
+		case "esc":
+			if m.inspecting {
+				m.inspecting = false
+				m.inspectScroll = 0
+				return m, nil
+			}
 		case "i", "/":
 			if m.activeRoom.ID == "" {
 				m.statusMsg = "no active room"
@@ -337,6 +344,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			filtered := m.filteredEvents()
 			m.selected = max(0, len(filtered)-1)
 			m.autoFollow = true
+			m.inspectScroll = 0
 			m.statusMsg = "filter: " + filterLabels[m.filterMode]
 			m.statusErr = false
 		case "p":
@@ -348,30 +356,66 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 			m.bumpActivity(store.Event{Type: store.EventTypeMsg})
 		case "up", "k":
-			if m.selected > 0 {
-				m.selected--
-				m.autoFollow = false
-			}
+			m.moveSelection(-1)
 		case "down", "j":
-			filtered := m.filteredEvents()
-			if m.selected < len(filtered)-1 {
-				m.selected++
+			m.moveSelection(1)
+		case "pgup", "ctrl+u":
+			m.moveSelection(-8)
+		case "pgdown", "ctrl+d":
+			m.moveSelection(8)
+		case "[", "K":
+			if m.inspecting && m.inspectScroll > 0 {
+				m.inspectScroll = max(0, m.inspectScroll-3)
 			}
-			if m.selected >= len(filtered)-1 {
-				m.autoFollow = true
+		case "]", "J":
+			if m.inspecting {
+				m.inspectScroll += 3
 			}
-		case "G":
+		case "g", "home":
+			if len(m.filteredEvents()) > 0 {
+				m.selected = 0
+				m.autoFollow = false
+				m.inspectScroll = 0
+			}
+		case "G", "end":
 			filtered := m.filteredEvents()
 			m.selected = max(0, len(filtered)-1)
 			m.autoFollow = true
 			m.scrollOff = 0
+			m.inspectScroll = 0
 		case "enter":
 			if len(m.filteredEvents()) > 0 {
-				m.inspecting = true
+				m.inspecting = !m.inspecting
+				m.inspectScroll = 0
 			}
 		}
 	}
 	return m, nil
+}
+
+func (m *Model) moveSelection(delta int) {
+	filtered := m.filteredEvents()
+	if len(filtered) == 0 {
+		m.selected = 0
+		m.autoFollow = true
+		return
+	}
+	next := m.selected + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(filtered) {
+		next = len(filtered) - 1
+	}
+	if next != m.selected {
+		m.inspectScroll = 0
+	}
+	m.selected = next
+	if delta < 0 {
+		m.autoFollow = next == len(filtered)-1
+	} else {
+		m.autoFollow = next >= len(filtered)-1
+	}
 }
 
 func (m *Model) switchRoom(room store.RoomMeta) {
@@ -382,6 +426,7 @@ func (m *Model) switchRoom(room store.RoomMeta) {
 	m.selected = 0
 	m.autoFollow = true
 	m.scrollOff = 0
+	m.inspectScroll = 0
 	m.pulses = append(m.pulses, SignalPulse{
 		OriginX:   0.5,
 		Age:       0,
@@ -485,7 +530,7 @@ func (m Model) filteredEvents() []store.Event {
 
 func Run(cfg Config) error {
 	m := New(cfg)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	m.cancel()
 	return err

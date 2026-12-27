@@ -24,6 +24,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"relay_who","arguments":{"room":"mcp-demo"}}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"relay_log","arguments":{"room":"mcp-demo","last":10}}}`,
 		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"relay_wait","arguments":{"room":"mcp-demo","as":"codex","timeout":"40ms"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"relay_ping","arguments":{"room":"mcp-demo","from":"claude","to":"codex"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"relay_pong","arguments":{"room":"mcp-demo","as":"codex","note":"still working"}}}`,
 	}
 
 	input := strings.Join(requests, "\n") + "\n"
@@ -33,8 +35,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 9 {
-		t.Fatalf("expected 9 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
+	if len(lines) != 11 {
+		t.Fatalf("expected 11 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
 	}
 
 	var initResp struct {
@@ -61,8 +63,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("parse list resp: %v", err)
 	}
-	if len(listResp.Result.Tools) != 7 {
-		t.Fatalf("expected 7 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 9 {
+		t.Fatalf("expected 9 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	if !strings.Contains(lines[5], "schema ready") {
@@ -70,5 +72,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(lines[8], "timeout") || !strings.Contains(lines[8], `"isError":false`) {
 		t.Fatalf("expected clean timeout response, got: %s", lines[8])
+	}
+	if !strings.Contains(lines[9], "peer.ping") || !strings.Contains(lines[10], "still working") {
+		t.Fatalf("expected ping/pong responses, got:\n%s\n%s", lines[9], lines[10])
 	}
 }
