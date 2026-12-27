@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -157,9 +158,10 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 			Dir     string `json:"dir"`
 			Name    string `json:"name"`
 			Harness string `json:"harness"`
-			Model   string `json:"model"`
-			Role    string `json:"role"`
-			Replace bool   `json:"replace"`
+			Model    string `json:"model"`
+			Role     string `json:"role"`
+			Replace  bool   `json:"replace"`
+			RexBlock string `json:"rex_block"`
 		}
 		if err := decodeArgs(rawArgs, &a); err != nil {
 			return errResult(err)
@@ -168,13 +170,18 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
+		rexBlock := strings.TrimSpace(a.RexBlock)
+		if rexBlock == "" {
+			rexBlock = strings.TrimSpace(os.Getenv("REX_BLOCK"))
+		}
 		res, err := st.Join(room, store.JoinRequest{
-			Name:    a.Name,
-			Harness: a.Harness,
-			Model:   a.Model,
-			Role:    a.Role,
-			Dir:     a.Dir,
-			Replace: a.Replace,
+			Name:     a.Name,
+			Harness:  a.Harness,
+			Model:    a.Model,
+			Role:     a.Role,
+			Dir:      a.Dir,
+			Replace:  a.Replace,
+			RexBlock: rexBlock,
 		})
 		if err != nil {
 			return errResult(err)
@@ -598,8 +605,9 @@ func toolDefinitions() []toolDefinition {
 					"name":    map[string]any{"type": "string", "description": "Short unique peer name"},
 					"harness": map[string]any{"type": "string", "description": "Agent harness (claude, codex, antigravity, etc.)"},
 					"model":   map[string]any{"type": "string", "description": "Model identifier"},
-					"role":    map[string]any{"type": "string", "description": "Short role description"},
-					"replace": map[string]any{"type": "boolean", "description": "Replace an existing peer with the same name"},
+					"role":      map[string]any{"type": "string", "description": "Short role description"},
+					"replace":   map[string]any{"type": "boolean", "description": "Replace an existing peer with the same name"},
+					"rex_block": map[string]any{"type": "string", "description": "Optional Rex pane block ID (defaults to REX_BLOCK env)"},
 				}),
 			},
 		},

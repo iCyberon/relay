@@ -19,6 +19,7 @@ import (
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
 	"github.com/icyberon/relay/internal/mcp"
+	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
 	"github.com/icyberon/relay/internal/store"
 	"github.com/icyberon/relay/internal/tui"
@@ -77,6 +78,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdClean(rest, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(rest, stdout, stderr)
+	case "rex":
+		return cmdRex(rest, stdout, stderr)
 	case "mcp":
 		return cmdMCP(rest, stdin, stdout, stderr)
 	case "install-skill":
@@ -180,6 +183,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 
 	if err := tui.Run(tui.Config{
 		Store:          st,
+		StoreDir:       cf.storeDir,
 		InitialRoom:    room,
 		DemoMode:       demo,
 		HasTarget:      hasTarget,
@@ -197,13 +201,14 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 func cmdJoin(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("join", stderr)
 	var cf commonFlags
-	var name, harness, model, role string
+	var name, harness, model, role, rexBlock string
 	var replace bool
 	addCommonFlags(fs, &cf)
 	fs.StringVar(&name, "name", "", "peer name")
 	fs.StringVar(&harness, "harness", "agent", "agent harness (claude, codex, antigravity, human, ...)")
 	fs.StringVar(&model, "model", "", "model identifier")
 	fs.StringVar(&role, "role", "", "short role description")
+	fs.StringVar(&rexBlock, "rex-block", os.Getenv("REX_BLOCK"), "Rex pane block id (defaults to $REX_BLOCK)")
 	fs.BoolVar(&replace, "replace", false, "replace existing peer with the same name")
 	if err := fs.Parse(args); err != nil {
 		return ExitErr
@@ -216,12 +221,13 @@ func cmdJoin(args []string, stdout, stderr io.Writer) int {
 	}
 	st := store.New(cf.storeDir)
 	res, err := st.Join(room, store.JoinRequest{
-		Name:    name,
-		Harness: harness,
-		Model:   model,
-		Role:    role,
-		Dir:     cf.dir,
-		Replace: replace,
+		Name:     name,
+		Harness:  harness,
+		Model:    model,
+		Role:     role,
+		Dir:      cf.dir,
+		Replace:  replace,
+		RexBlock: rexBlock,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "relay join: %v\n", err)
@@ -244,6 +250,9 @@ func cmdJoin(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "] status=%s", p.Status)
 			if p.Role != "" {
 				fmt.Fprintf(stdout, " role=%q", p.Role)
+			}
+			if p.RexBlock != "" {
+				fmt.Fprintf(stdout, " rex=%s", rex.ShortBlockID(p.RexBlock))
 			}
 			fmt.Fprintln(stdout)
 		}
@@ -567,6 +576,9 @@ func cmdWho(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %-16s %-12s %-14s %-8s", p.ID, p.Harness, p.Model, p.Status)
 		if p.Role != "" {
 			fmt.Fprintf(stdout, " %s", p.Role)
+		}
+		if p.RexBlock != "" {
+			fmt.Fprintf(stdout, " [rex=%s]", rex.ShortBlockID(p.RexBlock))
 		}
 		fmt.Fprintln(stdout)
 	}
@@ -1306,6 +1318,7 @@ Usage:
   relay who                                             List active peers
   relay log [--last 20]                                 Show recent room transcript
   relay rooms                                           List known rooms
+  relay rex [status|open|focus|capture]                 Rex terminal integration & pane control
   relay mcp                                             Run stdio MCP server
   relay harnesses                                       List all 25 supported harnesses & detection status
   relay skills [status|install|update]                  Inspect, install, or update SKILL.md files

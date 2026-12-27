@@ -164,3 +164,28 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("version json failed (%d): %s %s", code, out, errOut)
 	}
 }
+
+func TestRexEnvAndJoinBlock(t *testing.T) {
+	storeDir := t.TempDir()
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:test-123456")
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, errOut := run("join", "--store", storeDir, "--room", "rex-room", "--name", "claude", "--harness", "claude", "--json")
+	if code != ExitOK || !strings.Contains(out, `"rex_block": "block:test-123456"`) {
+		t.Fatalf("join should capture REX_BLOCK (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("who", "--store", storeDir, "--room", "rex-room", "--json")
+	if code != ExitOK || !strings.Contains(out, `"rex_block": "block:test-123456"`) {
+		t.Fatalf("who should report rex_block (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("rex", "status", "--json")
+	if code != ExitOK || !strings.Contains(out, `"in_rex": true`) || !strings.Contains(out, `"block_id": "block:test-123456"`) {
+		t.Fatalf("rex status failed (%d): %s %s", code, out, errOut)
+	}
+}

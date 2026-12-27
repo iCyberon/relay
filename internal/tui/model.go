@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/store"
 )
 
@@ -43,6 +44,10 @@ type cleanupAdviceMsg store.CleanupAdvice
 type sendDoneMsg struct {
 	ev  store.Event
 	err error
+}
+type rexFocusDoneMsg struct {
+	peerID string
+	err    error
 }
 
 type kittySlot struct {
@@ -76,6 +81,7 @@ func (k *kittySlot) drainEscapes() string {
 
 type Config struct {
 	Store          *store.Store
+	StoreDir       string
 	InitialRoom    store.RoomMeta
 	DemoMode       bool
 	HasTarget      bool
@@ -83,6 +89,7 @@ type Config struct {
 	LogStyle       string
 	StartDashboard bool
 	NotifyMode     string
+	RexMode        string
 }
 
 type Model struct {
@@ -120,10 +127,19 @@ type Model struct {
 	searchInput textinput.Model
 	searchQuery string
 
+	storeDir        string
+	graphicsMode    string
 	notifyMode      string
 	lastNotifyAt    time.Time
 	pendingAlertSeq string
 	cleanupAdvice   store.CleanupAdvice
+
+	rexEnabled     bool
+	rexResumeToken string
+	lastOSC7501    string
+	lastOSC7577    string
+	needsAttention bool
+	attentionMsg   string
 
 	pickerOpen  bool
 	pickerInput textinput.Model
@@ -179,26 +195,37 @@ func New(cfg Config) Model {
 	if nm == "" {
 		nm = "auto"
 	}
+	rexOn := rex.InRex()
+	switch strings.ToLower(strings.TrimSpace(cfg.RexMode)) {
+	case "on", "true", "1":
+		rexOn = true
+	case "off", "false", "0":
+		rexOn = false
+	}
 
 	m := Model{
-		store:         cfg.Store,
-		demoMode:      cfg.DemoMode,
-		hasTarget:     cfg.HasTarget,
-		viewMode:      vm,
-		logStyle:      style,
-		selectedPeers: make(map[string]bool),
-		activeRoom:    cfg.InitialRoom,
-		activityHist:  make([]float64, 28),
-		autoFollow:    true,
-		input:         ti,
-		pickerInput:   pi,
-		searchInput:   si,
-		notifyMode:    nm,
-		kittyEnabled:  DetectKittyGraphics(cfg.GraphicsMode),
-		bannerSlot:    kittySlot{baseID: kittyBannerBaseID},
-		chartSlot:     kittySlot{baseID: kittyChartBaseID},
-		ctx:           ctx,
-		cancel:        cancel,
+		store:          cfg.Store,
+		storeDir:       cfg.StoreDir,
+		demoMode:       cfg.DemoMode,
+		hasTarget:      cfg.HasTarget,
+		viewMode:       vm,
+		logStyle:       style,
+		selectedPeers:  make(map[string]bool),
+		activeRoom:     cfg.InitialRoom,
+		activityHist:   make([]float64, 28),
+		autoFollow:     true,
+		input:          ti,
+		pickerInput:    pi,
+		searchInput:    si,
+		graphicsMode:   cfg.GraphicsMode,
+		notifyMode:     nm,
+		rexEnabled:     rexOn,
+		rexResumeToken: os.Getenv("OSC7577_TOKEN"),
+		kittyEnabled:   DetectKittyGraphics(cfg.GraphicsMode),
+		bannerSlot:     kittySlot{baseID: kittyBannerBaseID},
+		chartSlot:      kittySlot{baseID: kittyChartBaseID},
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	if cfg.InitialRoom.ID != "" {
 		m.rooms = []store.RoomSummary{{Meta: cfg.InitialRoom}}
@@ -416,6 +443,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingAlertSeq = ""
 		return m, nil
 
+	case rexFocusDoneMsg:
+		if msg.err != nil {
+			m.statusMsg = "rex focus failed: " + msg.err.Error()
+			m.statusErr = true
+		} else {
+			m.statusMsg = fmt.Sprintf("focused Rex pane for %s", msg.peerID)
+			m.statusErr = false
+		}
+		return m, nil
+
 	case cleanupAdviceMsg:
 		m.cleanupAdvice = store.CleanupAdvice(msg)
 		if msg.Suggest || msg.AutoCleaned > 0 {
@@ -457,9 +494,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if ev.Seq > prevSeq {
 						m.spawnPulseForEvent(ev)
 						m.bumpActivity(ev)
-						if title, body, ok := ShouldNotifyEvent(ev); ok && time.Since(m.lastNotifyAt) >= 5*time.Second {
-							m.lastNotifyAt = time.Now()
-							m.pendingAlertSeq += SendNotification(m.notifyMode, title, body)
+						if title, body, ok := ShouldNotifyEvent(ev); ok {
+							m.needsAttention = true
+							attn := strings.TrimPrefix(title, "relay: ")
+							if b := strings.TrimSpace(body); b != "" {
+								attn += " — " + b
+							}
+							m.attentionMsg = attn
+							if time.Since(m.lastNotifyAt) >= 5*time.Second {
+								m.lastNotifyAt = time.Now()
+								m.pendingAlertSeq += SendNotification(m.notifyMode, title, body)
+							}
 						}
 					}
 				}
@@ -485,6 +530,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			chartW := max(20, m.width-6)
 			m.syncKittyChart(chartW, 4, buckets)
 		}
+		m.syncRexStatus()
+		m.syncRexResume()
 		if m.pendingAlertSeq != "" {
 			return m, func() tea.Msg { return clearAlertMsg{} }
 		}
@@ -498,7 +545,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.statusMsg = fmt.Sprintf("sent #%d → %s", msg.ev.Seq, msg.ev.To)
 		m.statusErr = false
+		m.clearAttention()
 		m.spawnPulseForEvent(msg.ev)
+		if m.pendingAlertSeq != "" {
+			return m, tea.Batch(m.refreshCmd(), func() tea.Msg { return clearAlertMsg{} })
+		}
 		return m, m.refreshCmd()
 
 	case tea.MouseMsg:
@@ -646,6 +697,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, textinput.Blink
 		case "D":
 			m.toggleDashboard()
+			m.syncRexResume()
+			if m.pendingAlertSeq != "" {
+				return m, tea.Batch(m.refreshCmd(), func() tea.Msg { return clearAlertMsg{} })
+			}
 			return m, m.refreshCmd()
 		case "d":
 			if m.viewMode == viewDashboard {
@@ -686,8 +741,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.statusErr = true
 					return m, nil
 				}
+				m.clearAttention()
 				m.composing = true
 				m.input.Focus()
+				if m.pendingAlertSeq != "" {
+					return m, tea.Batch(textinput.Blink, func() tea.Msg { return clearAlertMsg{} })
+				}
 				return m, textinput.Blink
 			}
 		case "p":
@@ -802,8 +861,14 @@ func (m Model) updateRoomKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.statusErr = false
 	case "up", "k":
 		m.moveSelection(-1)
+		if m.pendingAlertSeq != "" {
+			return m, func() tea.Msg { return clearAlertMsg{} }
+		}
 	case "down", "j":
 		m.moveSelection(1)
+		if m.pendingAlertSeq != "" {
+			return m, func() tea.Msg { return clearAlertMsg{} }
+		}
 	case "pgup", "ctrl+u":
 		m.moveSelection(-8)
 	case "pgdown", "ctrl+d":
@@ -847,13 +912,42 @@ func (m Model) updateRoomKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusErr = false
 			return m, func() tea.Msg { return clearAlertMsg{} }
 		}
+	case "o":
+		m.clearAttention()
+		if !m.rexEnabled {
+			m.statusMsg = "not running inside Rex terminal"
+			m.statusErr = true
+			return m, nil
+		}
+		peer, ok := m.targetRexPeer()
+		if !ok || peer.RexBlock == "" {
+			m.statusMsg = "selected peer has no Rex pane"
+			m.statusErr = true
+			if m.pendingAlertSeq != "" {
+				return m, func() tea.Msg { return clearAlertMsg{} }
+			}
+			return m, nil
+		}
+		ctx := m.ctx
+		cmds := []tea.Cmd{func() tea.Msg {
+			err := rex.FocusBlock(ctx, peer.RexBlock)
+			return rexFocusDoneMsg{peerID: peer.ID, err: err}
+		}}
+		if m.pendingAlertSeq != "" {
+			cmds = append(cmds, func() tea.Msg { return clearAlertMsg{} })
+		}
+		return m, tea.Batch(cmds...)
 	case "enter":
 		if len(m.filteredEvents()) > 0 {
+			m.clearAttention()
 			m.inspecting = !m.inspecting
 			if m.inspecting {
 				m.contextOpen = false
 			}
 			m.inspectScroll = 0
+			if m.pendingAlertSeq != "" {
+				return m, func() tea.Msg { return clearAlertMsg{} }
+			}
 		}
 	}
 	return m, nil
@@ -1057,6 +1151,128 @@ func (m *Model) moveSelection(delta int) {
 	} else {
 		m.autoFollow = next >= len(filtered)-1
 	}
+	m.clearAttention()
+}
+
+func (m *Model) clearAttention() {
+	if !m.needsAttention {
+		return
+	}
+	m.needsAttention = false
+	m.attentionMsg = ""
+	m.syncRexStatus()
+}
+
+func (m *Model) syncRexStatus() {
+	if !m.rexEnabled {
+		return
+	}
+	roomName := m.activeRoom.Name
+	if roomName == "" {
+		roomName = "relay"
+	}
+	rep := rex.StatusReport{
+		App:      "relay",
+		Progress: -1,
+	}
+	if m.needsAttention {
+		rep.State = rex.StateBlocked
+		rep.Kind = rex.KindQuestion
+		rep.Msg = m.attentionMsg
+	} else {
+		activeCount := len(m.peers)
+		if m.viewMode == viewDashboard {
+			activeCount = 0
+			for _, r := range m.rooms {
+				activeCount += r.ActivePeers
+			}
+		}
+		if activeCount > 0 {
+			rep.State = rex.StateWorking
+			if m.viewMode == viewDashboard {
+				rep.Msg = fmt.Sprintf("dashboard: %d active peers", activeCount)
+			} else {
+				rep.Msg = fmt.Sprintf("%s: %d peers", roomName, activeCount)
+			}
+		} else {
+			rep.State = rex.StateIdle
+			rep.Msg = fmt.Sprintf("%s: idle", roomName)
+		}
+	}
+	seq := rex.FormatOSC7501(rep)
+	if seq != "" && seq != m.lastOSC7501 {
+		m.lastOSC7501 = seq
+		m.pendingAlertSeq += seq
+	}
+}
+
+func (m *Model) syncRexResume() {
+	if m.demoMode || m.rexResumeToken == "" {
+		return
+	}
+	argv := []string{"relay", "watch"}
+	if m.viewMode == viewDashboard {
+		argv = append(argv, "--dashboard")
+	} else if m.activeRoom.ID != "" {
+		argv = append(argv, "--room", m.activeRoom.ID)
+	}
+	if m.storeDir != "" {
+		argv = append(argv, "--store", m.storeDir)
+	}
+	if m.logStyle == logStyleGrouped {
+		argv = append(argv, "--style", "grouped")
+	}
+	if m.graphicsMode != "" && m.graphicsMode != "auto" {
+		argv = append(argv, "--graphics", m.graphicsMode)
+	}
+	if m.notifyMode != "" && m.notifyMode != "auto" {
+		argv = append(argv, "--notify", m.notifyMode)
+	}
+	cwd := m.activeRoom.Dir
+	if cwd == "" || !strings.HasPrefix(cwd, "/") {
+		cwd, _ = os.Getwd()
+	}
+	key := strings.Join(argv, "\x00") + "\x01" + cwd
+	if key == m.lastOSC7577 {
+		return
+	}
+	seq := rex.FormatOSC7577(argv, cwd, os.Getpid(), time.Now(), m.rexResumeToken)
+	if seq != "" {
+		m.lastOSC7577 = key
+		m.pendingAlertSeq += seq
+	}
+}
+
+func (m Model) targetRexPeer() (store.Peer, bool) {
+	if len(m.selectedPeers) == 1 {
+		for id := range m.selectedPeers {
+			for _, p := range m.peers {
+				if p.ID == id {
+					return p, true
+				}
+			}
+		}
+	}
+	if filtered := m.filteredEvents(); len(filtered) > 0 {
+		ev := filtered[clampInt(m.selected, 0, len(filtered)-1)]
+		for _, p := range m.peers {
+			if p.ID == ev.From && p.RexBlock != "" {
+				return p, true
+			}
+		}
+	}
+	var match store.Peer
+	count := 0
+	for _, p := range m.peers {
+		if p.RexBlock != "" {
+			match = p
+			count++
+		}
+	}
+	if count == 1 {
+		return match, true
+	}
+	return store.Peer{}, false
 }
 
 func (m *Model) switchRoom(room store.RoomMeta) {
@@ -1070,6 +1286,8 @@ func (m *Model) switchRoom(room store.RoomMeta) {
 	m.scrollOff = 0
 	m.inspectScroll = 0
 	m.inspecting = false
+	m.needsAttention = false
+	m.attentionMsg = ""
 	m.pulses = append(m.pulses, SignalPulse{
 		OriginX:   0.5,
 		Age:       0,
@@ -1078,6 +1296,8 @@ func (m *Model) switchRoom(room store.RoomMeta) {
 	})
 	m.bannerSlot.lastKey = ""
 	m.syncKittyBanner()
+	m.syncRexStatus()
+	m.syncRexResume()
 }
 
 func (m *Model) spawnPulseForEvent(ev store.Event) {
@@ -1340,6 +1560,12 @@ func Run(cfg Config) error {
 	_, err := p.Run()
 	if m.kittyEnabled {
 		_, _ = os.Stdout.WriteString(KittyDeleteAll())
+	}
+	if m.rexEnabled {
+		_, _ = os.Stdout.WriteString(rex.ClearOSC7501(""))
+	}
+	if !m.demoMode && m.rexResumeToken != "" {
+		_, _ = os.Stdout.WriteString(rex.ClearOSC7577(os.Getpid(), time.Now(), m.rexResumeToken))
 	}
 	m.cancel()
 	return err

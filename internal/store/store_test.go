@@ -464,3 +464,30 @@ func TestCleanAndAdvice(t *testing.T) {
 		t.Fatalf("expected only active room kept, got %+v", rooms)
 	}
 }
+
+func TestPeerRexBlockPreserved(t *testing.T) {
+	st := New(t.TempDir())
+	room := RoomMeta{ID: "room-rex", Name: "rex"}
+	j, err := st.Join(room, JoinRequest{Name: "claude", Harness: "claude", RexBlock: "block:01a2b3ca-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Peer.RexBlock != "block:01a2b3ca-test" {
+		t.Fatalf("expected rex block on join, got %q", j.Peer.RexBlock)
+	}
+	peers, _, err := st.Who(room)
+	if err != nil || len(peers) != 1 || peers[0].RexBlock != "block:01a2b3ca-test" {
+		t.Fatalf("expected rex block in who, got %+v err=%v", peers, err)
+	}
+
+	if _, err := st.Leave(room, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pong(room, "claude", "back"); err != nil {
+		t.Fatal(err)
+	}
+	peers, _, err = st.Who(room)
+	if err != nil || len(peers) != 1 || peers[0].RexBlock != "block:01a2b3ca-test" {
+		t.Fatalf("expected rex block preserved on restore, got %+v err=%v", peers, err)
+	}
+}

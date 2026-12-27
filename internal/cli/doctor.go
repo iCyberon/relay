@@ -7,11 +7,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
 	"github.com/icyberon/relay/internal/store"
 	"github.com/icyberon/relay/internal/tui"
@@ -33,6 +35,10 @@ type doctorReport struct {
 	SkillsInstalled int    `json:"skills_installed"`
 	SkillsOutdated  int    `json:"skills_outdated"`
 	KittyGraphics   bool   `json:"kitty_graphics"`
+	RexDetected     bool   `json:"rex_detected,omitempty"`
+	RexBlock        string `json:"rex_block,omitempty"`
+	RexVersion      string `json:"rex_version,omitempty"`
+	RexResumeReady  bool   `json:"rex_resume_ready,omitempty"`
 	LatestVersion   string `json:"latest_version,omitempty"`
 	UpdateAvailable bool   `json:"update_available,omitempty"`
 	UpdateError     string `json:"update_error,omitempty"`
@@ -60,6 +66,19 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		BinaryPath:    exe,
 		StoreDir:      st.BaseDir,
 		KittyGraphics: tui.DetectKittyGraphics("auto"),
+	}
+
+	rexEnv := rex.Detect()
+	rep.RexDetected = rexEnv.InRex
+	rep.RexBlock = rexEnv.BlockID
+	rep.RexVersion = rexEnv.TermVersion
+	rep.RexResumeReady = rexEnv.ResumeReady
+	if rexEnv.BinaryPath != "" && rep.RexVersion == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		if info, err := rex.Whoami(ctx); err == nil {
+			rep.RexVersion = info.RexVersion
+		}
+		cancel()
 	}
 
 	if err := os.MkdirAll(st.BaseDir, 0o755); err != nil {
@@ -138,6 +157,19 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  auto-clean: %v (run 'relay clean --auto-clean on' to enable)\n", rep.AutoClean)
 	fmt.Fprintf(stdout, "  harnesses:  %d detected, %d skills installed, %d outdated\n", rep.HarnessesFound, rep.SkillsInstalled, rep.SkillsOutdated)
 	fmt.Fprintf(stdout, "  kitty gfx:  %v\n", rep.KittyGraphics)
+	if rep.RexDetected {
+		parts := []string{"detected"}
+		if rep.RexVersion != "" {
+			parts = append(parts, rep.RexVersion)
+		}
+		if rep.RexBlock != "" {
+			parts = append(parts, "block="+rex.ShortBlockID(rep.RexBlock))
+		}
+		parts = append(parts, fmt.Sprintf("resume=%v", rep.RexResumeReady))
+		fmt.Fprintf(stdout, "  rex:        %s\n", strings.Join(parts, ", "))
+	} else {
+		fmt.Fprintf(stdout, "  rex:        not detected\n")
+	}
 	if rep.SkillsOutdated > 0 {
 		fmt.Fprintf(stdout, "  hint:       run 'relay skills update' to refresh %d outdated skill(s)\n", rep.SkillsOutdated)
 	}

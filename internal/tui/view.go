@@ -108,6 +108,15 @@ func (m Model) renderHeader(w int) string {
 			Padding(0, 1).
 			Render("DEMO")
 	}
+	rexTag := ""
+	if m.rexEnabled {
+		rexTag = " " + lipgloss.NewStyle().
+			Background(HexSurface).
+			Foreground(HexCodex).
+			Bold(true).
+			Padding(0, 1).
+			Render("REX")
+	}
 
 	roomPill := lipgloss.NewStyle().
 		Background(HexSelectBG).
@@ -121,7 +130,7 @@ func (m Model) renderHeader(w int) string {
 		dirHint = " " + lipgloss.NewStyle().Foreground(HexDim).Render(truncate(m.activeRoom.Dir, 28))
 	}
 
-	title := lipgloss.NewStyle().Foreground(HexBright).Bold(true).Render("▓▒░ RELAY // ") + roomPill + demoTag + dirHint
+	title := lipgloss.NewStyle().Foreground(HexBright).Bold(true).Render("▓▒░ RELAY // ") + roomPill + demoTag + rexTag + dirHint
 
 	active, _ := m.splitRooms()
 	dashStyle := lipgloss.NewStyle().Foreground(HexMuted)
@@ -308,8 +317,12 @@ func (m Model) renderSidebar(w, h int) string {
 			if claimCount > 0 {
 				claimTag = " " + lipgloss.NewStyle().Foreground(HexAmber).Render(fmt.Sprintf("🔒%d", claimCount))
 			}
+			rexMark := ""
+			if p.RexBlock != "" {
+				rexMark = " " + lipgloss.NewStyle().Foreground(HexCodex).Render("◫")
+			}
 			stTag := stStyle.Render(dot + " " + statusTxt)
-			top := fmt.Sprintf("%s %s %s%s %s", keyLabel, badge, name, claimTag, stTag)
+			top := fmt.Sprintf("%s %s %s%s%s %s", keyLabel, badge, name, claimTag, rexMark, stTag)
 			card := []string{top}
 
 			metaParts := []string{}
@@ -1123,6 +1136,9 @@ func (m Model) renderFooter(w int) string {
 			status = lipgloss.NewStyle().Foreground(col).Render("  │ " + m.statusMsg)
 		}
 		hintText := "1-9 peer · / find · v view · r/⌃K rooms · D dash · c ctx · enter inspect · y copy · i msg · q quit"
+		if m.rexEnabled && m.viewMode == viewRoom {
+			hintText = "1-9 peer · / find · v view · r/⌃K rooms · D dash · c ctx · o pane · enter inspect · y copy · i msg · q quit"
+		}
 		if m.viewMode == viewDashboard {
 			hintText = "1-9 jump room · arrows move · enter open · r/⌃K search · D/esc back · q quit"
 		} else if m.contextOpen {

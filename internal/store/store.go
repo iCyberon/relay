@@ -329,6 +329,7 @@ func (s *Store) Join(room RoomMeta, req JoinRequest) (JoinResult, error) {
 			JoinedAt: now,
 			LastSeen: now,
 			LastSeq:  st.LastSeq,
+			RexBlock: strings.TrimSpace(req.RexBlock),
 		}
 
 		metaMap := map[string]string{"harness": peer.Harness}
@@ -337,6 +338,9 @@ func (s *Store) Join(room RoomMeta, req JoinRequest) (JoinResult, error) {
 		}
 		if peer.Role != "" {
 			metaMap["role"] = peer.Role
+		}
+		if peer.RexBlock != "" {
+			metaMap["rex_block"] = peer.RexBlock
 		}
 
 		bodyParts := []string{fmt.Sprintf("%s joined", peer.ID)}
@@ -902,6 +906,7 @@ func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState,
 	harnessName := "agent"
 	model := ""
 	role := ""
+	rexBlock := ""
 	if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0); err == nil {
 		for i := len(evs) - 1; i >= 0; i-- {
 			e := evs[i]
@@ -913,6 +918,7 @@ func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState,
 				}
 				model = e.Meta["model"]
 				role = e.Meta["role"]
+				rexBlock = e.Meta["rex_block"]
 				break
 			}
 		}
@@ -928,6 +934,7 @@ func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState,
 		JoinedAt: now,
 		LastSeen: now,
 		LastSeq:  st.LastSeq,
+		RexBlock: rexBlock,
 	}
 	metaMap := map[string]string{"harness": p.Harness, "rejoined": "true"}
 	if p.Model != "" {
@@ -935,6 +942,9 @@ func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState,
 	}
 	if p.Role != "" {
 		metaMap["role"] = p.Role
+	}
+	if p.RexBlock != "" {
+		metaMap["rex_block"] = p.RexBlock
 	}
 	ev, err := s.appendEventLocked(roomPath, st, Event{
 		Timestamp:   now,

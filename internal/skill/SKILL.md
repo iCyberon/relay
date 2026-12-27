@@ -103,7 +103,18 @@ Active pins and claims are returned automatically when any peer runs `relay join
 If your harness has the `relay` MCP server connected (`relay mcp`), use the matching tools directly:
 `relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_ping`, `relay_pong`, `relay_claim`, `relay_release`, `relay_claims`, `relay_pin_set`, `relay_pin_delete`, `relay_pins`, `relay_log`.
 
-## 8. Updates
+## 8. Rex Terminal Integration
+
+When running inside Rex (`REX_BLOCK` set), `relay join` / `relay_join` automatically records your pane ID (override with `--rex-block`) so teammates or humans can jump to or inspect your pane:
+
+```bash
+relay rex status                      # Show Rex env & server connectivity
+relay rex open --split right          # Open relay TUI beside the current pane (or --split tab / --dashboard)
+relay rex focus <peer-id>             # Focus a peer's Rex pane
+relay rex capture <peer-id> --lines 60
+```
+
+## 9. Updates
 
 - Check/update the `relay` CLI binary (and auto-refresh installed skills): `relay update`
 - Check skill status across all 25 harnesses: `relay skills status`

@@ -59,6 +59,7 @@ type Peer struct {
 	LastSeq    int64     `json:"last_seq"`
 	PingSentAt time.Time `json:"ping_sent_at,omitempty"`
 	PingSeq    int64     `json:"ping_seq,omitempty"`
+	RexBlock   string    `json:"rex_block,omitempty"`
 }
 
 type Event struct {
@@ -92,8 +93,9 @@ type JoinRequest struct {
 	Harness string
 	Model   string
 	Role    string
-	Dir     string
-	Replace bool
+	Dir      string
+	Replace  bool
+	RexBlock string
 }
 
 type Claim struct {

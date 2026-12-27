@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/store"
 )
 
@@ -63,6 +64,9 @@ func SendNotification(mode, title, body string) string {
 		}
 		return "\a"
 	default:
+		if rex.InRex() {
+			return "\a"
+		}
 		return FormatOSC9(title, body) + "\a"
 	}
 }

@@ -139,6 +139,21 @@ Tools exposed: `relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_in
 relay hook codex --dir . --as codex
 ```
 
+## Rex Terminal Integration
+
+When running inside [Rex](https://www.superlogical.com/rex/docs), `relay` automatically integrates with Rex's terminal protocols and pane layout:
+
+- **Program Status (OSC 7501)**: TUI reports live `idle`, `working`, and `blocked` (on `@human` messages, questions, or liveness pings) to Rex tabs and session indicators, and clears on exit. Auto-notifications switch to bell-only inside Rex to avoid duplicate OSC 9 alerts.
+- **Program Resume (OSC 7577)**: When `OSC7577_TOKEN` is present, non-demo TUI sessions report a signed `relay watch` resume command so Rex can restore the room/dashboard after a restart.
+- **Peer Pane Tracking**: `relay join` and MCP `relay_join` automatically capture `$REX_BLOCK` (`--rex-block` to override) and preserve it across restores. In the TUI, peers with a recorded pane show `◫`; press `o` to jump to that peer's Rex pane.
+- **CLI Commands**:
+  ```bash
+  relay rex status [--json]
+  relay rex open [--split right|left|above|below|tab] [--ratio 35] [--dashboard] [--focus]
+  relay rex focus <peer-id>
+  relay rex capture <peer-id> [--lines 60]
+  ```
+
 ## Storage
 
 Zero daemon, zero CGo. Rooms live under `$RELAY_STORE` (default `/tmp/relay/rooms/<room-id>/`) using `flock`-protected append-only `events.jsonl` and atomic JSON state files.
