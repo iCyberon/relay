@@ -112,6 +112,53 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("pong failed (%d): %s %s", code, out, errOut)
 	}
 
+	code, out, errOut = run("claim", "internal/auth/", "--store", storeDir, "--room", "demo", "--as", "claude", "--note", "jwt")
+	if code != ExitOK || !strings.Contains(out, "claimed") {
+		t.Fatalf("claim failed (%d): %s %s", code, out, errOut)
+	}
+	code, _, _ = run("claim", "internal/auth/jwt.go", "--store", storeDir, "--room", "demo", "--as", "codex")
+	if code != ExitUnread {
+		t.Fatalf("expected conflict exit %d, got %d", ExitUnread, code)
+	}
+	code, out, _ = run("claims", "--store", storeDir, "--room", "demo")
+	if code != ExitOK || !strings.Contains(out, "internal/auth/") {
+		t.Fatalf("claims failed (%d): %s", code, out)
+	}
+	code, out, _ = run("release", "--store", storeDir, "--room", "demo", "--as", "claude", "--all")
+	if code != ExitOK || !strings.Contains(out, "released") {
+		t.Fatalf("release failed (%d): %s", code, out)
+	}
+
+	code, out, errOut = run("pin", "set", "branch", "feat/v030", "--store", storeDir, "--room", "demo", "--from", "claude")
+	if code != ExitOK || !strings.Contains(out, "feat/v030") {
+		t.Fatalf("pin set failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, _ = run("pin", "list", "--store", storeDir, "--room", "demo")
+	if code != ExitOK || !strings.Contains(out, "branch") {
+		t.Fatalf("pin list failed (%d): %s", code, out)
+	}
+	code, out, _ = run("export", "--store", storeDir, "--room", "demo", "--format", "md")
+	if code != ExitOK || !strings.Contains(out, "# Relay Transcript:") || !strings.Contains(out, "feat/v030") {
+		t.Fatalf("export md failed (%d): %s", code, out)
+	}
+	code, out, _ = run("pin", "rm", "branch", "--store", storeDir, "--room", "demo")
+	if code != ExitOK {
+		t.Fatalf("pin rm failed (%d): %s", code, out)
+	}
+
+	code, out, errOut = run("clean", "--store", storeDir, "--auto-clean", "on")
+	if code != ExitOK || !strings.Contains(out, "auto-clean=true") {
+		t.Fatalf("clean auto-clean failed (%d): %s %s", code, out, errOut)
+	}
+	code, _, errOut = run("clean", "--store", storeDir, "--dry-run", "--older-than", "7d")
+	if code != ExitOK {
+		t.Fatalf("clean dry-run failed (%d): %s", code, errOut)
+	}
+	code, out, errOut = run("doctor", "--store", storeDir, "--json")
+	if code != ExitOK || !strings.Contains(out, `"store_writable": true`) {
+		t.Fatalf("doctor failed (%d): %s %s", code, out, errOut)
+	}
+
 	code, out, errOut = run("version", "--json")
 	if code != ExitOK || !strings.Contains(out, `"version"`) || !strings.Contains(out, `"repo"`) {
 		t.Fatalf("version json failed (%d): %s %s", code, out, errOut)

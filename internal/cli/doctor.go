@@ -1,0 +1,157 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/skill"
+	"github.com/icyberon/relay/internal/store"
+	"github.com/icyberon/relay/internal/tui"
+	"github.com/icyberon/relay/internal/updater"
+)
+
+type doctorReport struct {
+	Version         string `json:"version"`
+	BinaryPath      string `json:"binary_path"`
+	StoreDir        string `json:"store_dir"`
+	StoreWritable   bool   `json:"store_writable"`
+	StoreError      string `json:"store_error,omitempty"`
+	TotalRooms      int    `json:"total_rooms"`
+	ActiveRooms     int    `json:"active_rooms"`
+	StaleRooms      int    `json:"stale_rooms"`
+	AutoClean       bool   `json:"auto_clean"`
+	CleanOlderThan  string `json:"clean_older_than"`
+	HarnessesFound  int    `json:"harnesses_detected"`
+	SkillsInstalled int    `json:"skills_installed"`
+	SkillsOutdated  int    `json:"skills_outdated"`
+	KittyGraphics   bool   `json:"kitty_graphics"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available,omitempty"`
+	UpdateError     string `json:"update_error,omitempty"`
+}
+
+func cmdDoctor(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("doctor", stderr)
+	var storeDir string
+	var checkUpdate, asJSON bool
+	fs.StringVar(&storeDir, "store", "", "override relay store path")
+	fs.BoolVar(&checkUpdate, "check-update", false, "query GitHub Releases for latest version")
+	fs.BoolVar(&asJSON, "json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+
+	st := store.New(storeDir)
+	exe, _ := os.Executable()
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+
+	rep := doctorReport{
+		Version:       buildinfo.Version,
+		BinaryPath:    exe,
+		StoreDir:      st.BaseDir,
+		KittyGraphics: tui.DetectKittyGraphics("auto"),
+	}
+
+	if err := os.MkdirAll(st.BaseDir, 0o755); err != nil {
+		rep.StoreError = err.Error()
+	} else if f, err := os.CreateTemp(st.BaseDir, ".doctor-*"); err != nil {
+		rep.StoreError = err.Error()
+	} else {
+		name := f.Name()
+		if lockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); lockErr != nil {
+			rep.StoreError = lockErr.Error()
+		} else {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			rep.StoreWritable = true
+		}
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
+
+	cfg := st.LoadConfig()
+	rep.AutoClean = cfg.AutoClean
+	rep.CleanOlderThan = cfg.CleanOlderThan
+	olderThan, err := store.ParseDurationDays(cfg.CleanOlderThan)
+	if err != nil {
+		olderThan = 7 * 24 * time.Hour
+	}
+	if rooms, err := st.ListRooms(); err == nil {
+		rep.TotalRooms = len(rooms)
+		now := time.Now().UTC()
+		for _, r := range rooms {
+			if r.ActivePeers > 0 {
+				rep.ActiveRooms++
+			} else if !r.LastActivity.IsZero() && now.Sub(r.LastActivity) >= olderThan {
+				rep.StaleRooms++
+			}
+		}
+	}
+
+	home, _ := os.UserHomeDir()
+	rep.HarnessesFound = len(harness.Detect(home))
+	if statuses, err := skill.Status(); err == nil {
+		for _, s := range statuses {
+			if s.State == "up-to-date" {
+				rep.SkillsInstalled++
+			} else if s.State == "outdated" {
+				rep.SkillsInstalled++
+				rep.SkillsOutdated++
+			}
+		}
+	}
+
+	if checkUpdate {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		chk, err := updater.Check(ctx, updater.Config{CurrentVersion: buildinfo.Version})
+		if err != nil {
+			rep.UpdateError = err.Error()
+		} else {
+			rep.LatestVersion = chk.LatestVersion
+			rep.UpdateAvailable = chk.UpdateAvailable
+		}
+	}
+
+	if asJSON {
+		writeJSON(stdout, rep)
+		return ExitOK
+	}
+
+	okMark := "ok"
+	if !rep.StoreWritable {
+		okMark = "FAIL: " + rep.StoreError
+	}
+	fmt.Fprintf(stdout, "relay doctor (%s)\n", rep.Version)
+	fmt.Fprintf(stdout, "  binary:     %s\n", rep.BinaryPath)
+	fmt.Fprintf(stdout, "  store:      %s (%s)\n", rep.StoreDir, okMark)
+	fmt.Fprintf(stdout, "  rooms:      %d total, %d active, %d stale (>%s)\n", rep.TotalRooms, rep.ActiveRooms, rep.StaleRooms, rep.CleanOlderThan)
+	fmt.Fprintf(stdout, "  auto-clean: %v (run 'relay clean --auto-clean on' to enable)\n", rep.AutoClean)
+	fmt.Fprintf(stdout, "  harnesses:  %d detected, %d skills installed, %d outdated\n", rep.HarnessesFound, rep.SkillsInstalled, rep.SkillsOutdated)
+	fmt.Fprintf(stdout, "  kitty gfx:  %v\n", rep.KittyGraphics)
+	if rep.SkillsOutdated > 0 {
+		fmt.Fprintf(stdout, "  hint:       run 'relay skills update' to refresh %d outdated skill(s)\n", rep.SkillsOutdated)
+	}
+	if rep.StaleRooms >= 3 && !rep.AutoClean {
+		fmt.Fprintf(stdout, "  hint:       run 'relay clean' to remove %d stale idle room(s)\n", rep.StaleRooms)
+	}
+	if checkUpdate {
+		if rep.UpdateError != "" {
+			fmt.Fprintf(stdout, "  update:     error (%s)\n", rep.UpdateError)
+		} else if rep.UpdateAvailable {
+			fmt.Fprintf(stdout, "  update:     %s -> %s available (run 'relay update')\n", rep.Version, rep.LatestVersion)
+		} else {
+			fmt.Fprintf(stdout, "  update:     up to date (%s)\n", rep.LatestVersion)
+		}
+	}
+	return ExitOK
+}

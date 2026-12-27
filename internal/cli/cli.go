@@ -63,6 +63,20 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdLog(rest, stdout, stderr)
 	case "rooms":
 		return cmdRooms(rest, stdout, stderr)
+	case "claim":
+		return cmdClaim(rest, stdout, stderr)
+	case "release":
+		return cmdRelease(rest, stdout, stderr)
+	case "claims":
+		return cmdClaims(rest, stdout, stderr)
+	case "pin":
+		return cmdPin(rest, stdout, stderr)
+	case "export":
+		return cmdExport(rest, stdout, stderr)
+	case "clean":
+		return cmdClean(rest, stdout, stderr)
+	case "doctor":
+		return cmdDoctor(rest, stdout, stderr)
 	case "mcp":
 		return cmdMCP(rest, stdin, stdout, stderr)
 	case "install-skill":
@@ -122,11 +136,12 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("watch", stderr)
 	var cf commonFlags
 	var demo, startDash bool
-	var graphicsMode, logStyle string
+	var graphicsMode, logStyle, notifyMode string
 	addCommonFlags(fs, &cf)
 	fs.BoolVar(&demo, "demo", false, "launch TUI with simulated multi-agent traffic in an isolated temp store")
 	fs.StringVar(&graphicsMode, "graphics", "auto", "graphics mode: auto|kitty|off")
 	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
+	fs.StringVar(&notifyMode, "notify", "auto", "attention alerts: auto|bell|osc9|desktop|off")
 	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
 	if err := fs.Parse(args); err != nil {
 		return ExitErr
@@ -171,6 +186,7 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 		GraphicsMode:   graphicsMode,
 		LogStyle:       logStyle,
 		StartDashboard: startDash,
+		NotifyMode:     notifyMode,
 	}); err != nil {
 		fmt.Fprintf(stderr, "relay watch: %v\n", err)
 		return ExitErr
@@ -230,6 +246,22 @@ func cmdJoin(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stdout, " role=%q", p.Role)
 			}
 			fmt.Fprintln(stdout)
+		}
+	}
+	if len(res.Pins) > 0 {
+		fmt.Fprintf(stdout, "pinned context (%d):\n", len(res.Pins))
+		for _, p := range res.Pins {
+			fmt.Fprintf(stdout, "  - %s = %s\n", p.Key, p.Value)
+		}
+	}
+	if len(res.Claims) > 0 {
+		fmt.Fprintf(stdout, "active claims (%d):\n", len(res.Claims))
+		for _, c := range res.Claims {
+			fmt.Fprintf(stdout, "  - %s (by %s", c.Path, c.Owner)
+			if c.Note != "" {
+				fmt.Fprintf(stdout, ": %s", c.Note)
+			}
+			fmt.Fprintln(stdout, ")")
 		}
 	}
 	fmt.Fprintf(stdout, "next: relay wait --as %s --after %d --timeout 10m\n", res.Peer.ID, res.Cursor)
@@ -592,6 +624,345 @@ func cmdRooms(args []string, stdout, stderr io.Writer) int {
 	for _, r := range rooms {
 		fmt.Fprintf(stdout, "%-28s peers=%-2d events=%-4d name=%s\n", r.Meta.ID, r.ActivePeers, r.TotalEvents, r.Meta.Name)
 	}
+	if adv, err := store.New(cf.storeDir).CheckCleanupAdvice(); err == nil && (adv.Suggest || adv.AutoCleaned > 0) {
+		fmt.Fprintf(stdout, "\nhint: %s\n", adv.Message)
+	}
+	return ExitOK
+}
+
+func cmdClaim(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("claim", stderr)
+	var cf commonFlags
+	var as, note string
+	var force bool
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&as, "as", "", "owner peer id")
+	fs.StringVar(&note, "note", "", "optional task note")
+	fs.BoolVar(&force, "force", false, "override an existing conflicting claim")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "usage: relay claim <path> --as <peer-id> [--note <text>] [--force]")
+		return ExitErr
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay claim: %v\n", err)
+		return ExitErr
+	}
+	res, err := store.New(cf.storeDir).Claim(room, store.ClaimRequest{
+		Path:  fs.Arg(0),
+		Owner: as,
+		Note:  note,
+		Force: force,
+	})
+	if errors.Is(err, store.ErrClaimConflict) {
+		if cf.asJSON {
+			writeJSON(stdout, map[string]any{"status": "conflict", "conflict": res.Conflict, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "conflict: %s is already claimed by %s\n", res.Conflict.Path, res.Conflict.Owner)
+		}
+		return ExitUnread
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "relay claim: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, res)
+		return ExitOK
+	}
+	fmt.Fprintf(stdout, "claimed %s as=%s\n", res.Claim.Path, res.Claim.Owner)
+	return ExitOK
+}
+
+func cmdRelease(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("release", stderr)
+	var cf commonFlags
+	var as string
+	var all bool
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&as, "as", "", "owner peer id")
+	fs.BoolVar(&all, "all", false, "release all claims held by --as")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	path := ""
+	if fs.NArg() > 0 {
+		path = fs.Arg(0)
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay release: %v\n", err)
+		return ExitErr
+	}
+	released, err := store.New(cf.storeDir).Release(room, as, path, all)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay release: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, map[string]any{"released": released})
+		return ExitOK
+	}
+	if len(released) == 0 {
+		fmt.Fprintln(stdout, "no matching claims to release")
+		return ExitOK
+	}
+	for _, c := range released {
+		fmt.Fprintf(stdout, "released %s (was %s)\n", c.Path, c.Owner)
+	}
+	return ExitOK
+}
+
+func cmdClaims(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("claims", stderr)
+	var cf commonFlags
+	addCommonFlags(fs, &cf)
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay claims: %v\n", err)
+		return ExitErr
+	}
+	claims, err := store.New(cf.storeDir).Claims(room)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay claims: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, claims)
+		return ExitOK
+	}
+	if len(claims) == 0 {
+		fmt.Fprintln(stdout, "no active claims")
+		return ExitOK
+	}
+	for _, c := range claims {
+		fmt.Fprintf(stdout, "%-32s owner=%-14s %s\n", c.Path, c.Owner, c.Note)
+	}
+	return ExitOK
+}
+
+func cmdPin(args []string, stdout, stderr io.Writer) int {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	fs := newFS("pin "+sub, stderr)
+	var cf commonFlags
+	var from string
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&from, "from", "human", "author peer id")
+	if err := fs.Parse(rest); err != nil {
+		return ExitErr
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay pin: %v\n", err)
+		return ExitErr
+	}
+	st := store.New(cf.storeDir)
+
+	switch sub {
+	case "set":
+		if fs.NArg() < 2 {
+			fmt.Fprintln(stderr, "usage: relay pin set <key> <value...> [--from <id>]")
+			return ExitErr
+		}
+		key := fs.Arg(0)
+		val := strings.Join(fs.Args()[1:], " ")
+		pin, err := st.PinSet(room, key, val, from)
+		if err != nil {
+			fmt.Fprintf(stderr, "relay pin set: %v\n", err)
+			return ExitErr
+		}
+		if cf.asJSON {
+			writeJSON(stdout, pin)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "pinned %s = %s\n", pin.Key, pin.Value)
+		return ExitOK
+	case "rm", "del", "delete":
+		if fs.NArg() < 1 {
+			fmt.Fprintln(stderr, "usage: relay pin rm <key>")
+			return ExitErr
+		}
+		if err := st.PinDelete(room, fs.Arg(0), from); err != nil {
+			fmt.Fprintf(stderr, "relay pin rm: %v\n", err)
+			return ExitErr
+		}
+		fmt.Fprintf(stdout, "unpinned %s\n", fs.Arg(0))
+		return ExitOK
+	case "list", "ls":
+		pins, err := st.Pins(room)
+		if err != nil {
+			fmt.Fprintf(stderr, "relay pin list: %v\n", err)
+			return ExitErr
+		}
+		if cf.asJSON {
+			writeJSON(stdout, pins)
+			return ExitOK
+		}
+		if len(pins) == 0 {
+			fmt.Fprintln(stdout, "no pinned context")
+			return ExitOK
+		}
+		for _, p := range pins {
+			fmt.Fprintf(stdout, "%-20s %s\n", p.Key, p.Value)
+		}
+		return ExitOK
+	default:
+		fmt.Fprintf(stderr, "relay pin: unknown subcommand %q (expected list|set|rm)\n", sub)
+		return ExitErr
+	}
+}
+
+func cmdExport(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("export", stderr)
+	var cf commonFlags
+	var format, outPath string
+	var last int
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&format, "format", "md", "export format: md|json")
+	fs.StringVar(&outPath, "out", "", "write export to file path instead of stdout")
+	fs.IntVar(&last, "last", 0, "limit to last N events (0 = all)")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	room, err := store.ResolveRoom(cf.room, cf.dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay export: %v\n", err)
+		return ExitErr
+	}
+	st := store.New(cf.storeDir)
+	peers, _, _ := st.Who(room)
+	pins, _ := st.Pins(room)
+	claims, _ := st.Claims(room)
+	evs, lastSeq, err := st.Log(room, last)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay export: %v\n", err)
+		return ExitErr
+	}
+
+	var data []byte
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		b, err := json.MarshalIndent(map[string]any{
+			"room":     room,
+			"last_seq": lastSeq,
+			"peers":    peers,
+			"pins":     pins,
+			"claims":   claims,
+			"events":   evs,
+		}, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "relay export: %v\n", err)
+			return ExitErr
+		}
+		data = append(b, '\n')
+	case "md", "markdown":
+		data = []byte(FormatMarkdown(room, peers, pins, claims, evs))
+	default:
+		fmt.Fprintf(stderr, "relay export: unsupported format %q (expected md|json)\n", format)
+		return ExitErr
+	}
+
+	if outPath != "" {
+		if err := os.WriteFile(outPath, data, 0o644); err != nil {
+			fmt.Fprintf(stderr, "relay export: write %s: %v\n", outPath, err)
+			return ExitErr
+		}
+		fmt.Fprintf(stdout, "exported %d events to %s\n", len(evs), outPath)
+		return ExitOK
+	}
+	_, _ = stdout.Write(data)
+	return ExitOK
+}
+
+func cmdClean(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("clean", stderr)
+	var cf commonFlags
+	var olderStr, autoClean string
+	var dryRun, includeEmpty bool
+	addCommonFlags(fs, &cf)
+	fs.StringVar(&olderStr, "older-than", "", "remove idle rooms older than duration (e.g. 7d, 24h)")
+	fs.BoolVar(&dryRun, "dry-run", false, "show what would be removed without deleting")
+	fs.BoolVar(&includeEmpty, "include-empty", false, "also remove idle rooms with zero events")
+	fs.StringVar(&autoClean, "auto-clean", "", "set auto-clean preference: on|off")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+	st := store.New(cf.storeDir)
+	cfg := st.LoadConfig()
+
+	if autoClean != "" {
+		switch strings.ToLower(strings.TrimSpace(autoClean)) {
+		case "on", "true", "1", "enable":
+			cfg.AutoClean = true
+		case "off", "false", "0", "disable":
+			cfg.AutoClean = false
+		default:
+			fmt.Fprintf(stderr, "relay clean: invalid --auto-clean value %q (expected on|off)\n", autoClean)
+			return ExitErr
+		}
+		if olderStr != "" {
+			if _, err := store.ParseDurationDays(olderStr); err != nil {
+				fmt.Fprintf(stderr, "relay clean: %v\n", err)
+				return ExitErr
+			}
+			cfg.CleanOlderThan = olderStr
+		}
+		if err := st.SaveConfig(cfg); err != nil {
+			fmt.Fprintf(stderr, "relay clean: save config: %v\n", err)
+			return ExitErr
+		}
+		if cf.asJSON {
+			writeJSON(stdout, cfg)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "auto-clean=%v older-than=%s\n", cfg.AutoClean, cfg.CleanOlderThan)
+		return ExitOK
+	}
+
+	if olderStr == "" {
+		olderStr = cfg.CleanOlderThan
+	}
+	olderThan, err := store.ParseDurationDays(olderStr)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay clean: %v\n", err)
+		return ExitErr
+	}
+	res, err := st.Clean(store.CleanOptions{
+		OlderThan:    olderThan,
+		IncludeEmpty: includeEmpty,
+		DryRun:       dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "relay clean: %v\n", err)
+		return ExitErr
+	}
+	if cf.asJSON {
+		writeJSON(stdout, res)
+		return ExitOK
+	}
+	if len(res.Removed) == 0 {
+		fmt.Fprintf(stdout, "nothing to clean (%d room(s) kept, threshold=%s)\n", res.Kept, olderStr)
+		return ExitOK
+	}
+	verb := "removed"
+	if res.DryRun {
+		verb = "would remove"
+	}
+	for _, r := range res.Removed {
+		fmt.Fprintf(stdout, "%s %s (%s, #%d events)\n", verb, r.Meta.ID, r.Meta.Name, r.TotalEvents)
+	}
+	fmt.Fprintf(stdout, "%s %d room(s), kept %d\n", verb, len(res.Removed), res.Kept)
 	return ExitOK
 }
 
@@ -876,7 +1247,7 @@ func printEvents(w io.Writer, evs []store.Event) {
 	for _, ev := range evs {
 		ts := ev.Timestamp.Local().Format("15:04:05")
 		switch ev.Type {
-		case store.EventTypePeerJoined, store.EventTypePeerLeft, store.EventTypePeerPing, store.EventTypePeerPong:
+		case store.EventTypePeerJoined, store.EventTypePeerLeft, store.EventTypePeerPing, store.EventTypePeerPong, store.EventTypeClaim, store.EventTypeRelease, store.EventTypePin:
 			fmt.Fprintf(w, "#%d [%s] (%s) %s\n", ev.Seq, ts, ev.Type, ev.Body)
 		default:
 			flags := ""
@@ -917,12 +1288,19 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `relay — daemonless multi-agent messaging hub for Claude Code, Codex CLI & Antigravity
 
 Usage:
-  relay [watch] [--demo] [--dashboard] [--style split|grouped] [--graphics auto|kitty|off]
-  relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster + cursor
-  relay leave --as <id>                                 Leave a room
+  relay [watch] [--demo] [--dashboard] [--style split|grouped] [--graphics auto|kitty|off] [--notify auto|bell|osc9|desktop|off]
+  relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster, pins, claims & cursor
+  relay leave --as <id>                                 Leave a room (auto-releases claims)
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)
   relay ping <target|@all> [--from <id>]                Ping idle peer(s) for liveness
   relay pong --as <id> [--note "<status>"]              Respond alive and keep peer active
+  relay claim <path> --as <id> [--note <t>] [--force]   Claim advisory lock on a file or directory
+  relay release [path|--all] --as <id>                  Release advisory claim(s)
+  relay claims                                          List active file/area claims
+  relay pin [list|set <k> <v>|rm <k>]                   Manage pinned shared context
+  relay export [--format md|json] [--out <path>]        Export room transcript and context
+  relay clean [--older-than 7d] [--dry-run] [--auto-clean on|off]
+  relay doctor [--check-update] [--json]                Check binary, store, skills & cleanup health
   relay wait --as <id> [--after <seq>] [--timeout 10m]  Exit-on-event blocking wait (0=event, 124=timeout)
   relay inbox --as <id> [--peek] [--exit-if-unread]     Non-blocking unread check (2=unread with flag)
   relay who                                             List active peers

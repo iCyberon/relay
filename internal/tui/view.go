@@ -21,7 +21,7 @@ func (m Model) View() string {
 		h = 32
 	}
 
-	prefix := ""
+	prefix := m.pendingAlertSeq
 	if m.kittyEnabled {
 		bs := m.bannerSlot
 		prefix += bs.drainEscapes()
@@ -33,10 +33,18 @@ func (m Model) View() string {
 	footer := m.renderFooter(w)
 	bodyH := max(6, h-lipgloss.Height(banner)-lipgloss.Height(footer))
 
+	drawerOpen := (m.inspecting && len(m.filteredEvents()) > 0) || m.contextOpen
+	renderDrawer := func(dw, dh int) string {
+		if m.contextOpen {
+			return m.renderContextDrawer(dw, dh)
+		}
+		return m.renderInspector(dw, dh)
+	}
+
 	var body string
 	if m.viewMode == viewDashboard {
 		body = m.renderDashboard(w, bodyH)
-	} else if m.inspecting && len(m.filteredEvents()) > 0 {
+	} else if drawerOpen {
 		switch {
 		case w >= 116:
 			leftW := clampInt(w*24/100, 26, 32)
@@ -44,20 +52,20 @@ func (m Model) View() string {
 			feedW := w - leftW - inspW - 2
 			left := m.renderSidebar(leftW, bodyH)
 			feed := m.renderFeed(feedW, bodyH)
-			insp := m.renderInspector(inspW, bodyH)
-			body = lipgloss.JoinHorizontal(lipgloss.Top, left, " ", feed, " ", insp)
+			drawer := renderDrawer(inspW, bodyH)
+			body = lipgloss.JoinHorizontal(lipgloss.Top, left, " ", feed, " ", drawer)
 		case w >= 86:
 			inspW := clampInt(w*44/100, 34, 48)
 			feedW := w - inspW - 1
 			feed := m.renderFeed(feedW, bodyH)
-			insp := m.renderInspector(inspW, bodyH)
-			body = lipgloss.JoinHorizontal(lipgloss.Top, feed, " ", insp)
+			drawer := renderDrawer(inspW, bodyH)
+			body = lipgloss.JoinHorizontal(lipgloss.Top, feed, " ", drawer)
 		default:
 			feedH := max(5, bodyH*45/100)
 			inspH := max(5, bodyH-feedH)
 			feed := m.renderFeed(w, feedH)
-			insp := m.renderInspector(w, inspH)
-			body = lipgloss.JoinVertical(lipgloss.Left, feed, insp)
+			drawer := renderDrawer(w, inspH)
+			body = lipgloss.JoinVertical(lipgloss.Left, feed, drawer)
 		}
 	} else if w >= 86 {
 		leftW := clampInt(w*30/100, 28, 38)
@@ -288,10 +296,20 @@ func (m Model) renderSidebar(w, h int) string {
 				metaStyle = lipgloss.NewStyle().Foreground(HexDim)
 			}
 
+			claimCount := 0
+			for _, cl := range m.claims {
+				if cl.Owner == p.ID {
+					claimCount++
+				}
+			}
 			badge := badgeStyle.Render(" " + strings.ToUpper(harnessShort(p.Harness)) + " ")
 			name := nameStyle.Render(truncate(p.ID, max(4, innerW-18)))
+			claimTag := ""
+			if claimCount > 0 {
+				claimTag = " " + lipgloss.NewStyle().Foreground(HexAmber).Render(fmt.Sprintf("🔒%d", claimCount))
+			}
 			stTag := stStyle.Render(dot + " " + statusTxt)
-			top := fmt.Sprintf("%s %s %s %s", keyLabel, badge, name, stTag)
+			top := fmt.Sprintf("%s %s %s%s %s", keyLabel, badge, name, claimTag, stTag)
 			card := []string{top}
 
 			metaParts := []string{}
@@ -380,6 +398,12 @@ func (m Model) renderFeed(w, h int) string {
 			chips = append(chips, lipgloss.NewStyle().Foreground(harnessHex(hr)).Bold(true).Render(id+"×"))
 		}
 		leftHead += " " + strings.Join(chips, " ") + " " + lipgloss.NewStyle().Foreground(HexMuted).Render("(0)")
+	}
+	if m.searchQuery != "" {
+		leftHead += " " + lipgloss.NewStyle().Background(HexSelectBG).Foreground(HexAmber).Bold(true).Render(" ⌕ "+truncate(m.searchQuery, 16)+" ")
+	}
+	if len(m.pins) > 0 || len(m.claims) > 0 {
+		leftHead += " " + lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("📌%d 🔒%d(c)", len(m.pins), len(m.claims)))
 	}
 
 	posStyle := lipgloss.NewStyle().Foreground(HexMuted)
@@ -873,6 +897,15 @@ func (m Model) renderDashboard(w, h int) string {
 	parts := []string{kpiRow, chartBox}
 	usedH := lipgloss.Height(kpiRow) + lipgloss.Height(chartBox)
 
+	if m.cleanupAdvice.Suggest || m.cleanupAdvice.AutoCleaned > 0 {
+		col := HexAmber
+		if m.cleanupAdvice.AutoCleaned > 0 {
+			col = HexCodex
+		}
+		parts = append(parts, lipgloss.NewStyle().Foreground(col).MaxWidth(w).Render("  ◌ "+m.cleanupAdvice.Message))
+		usedH++
+	}
+
 	secHead := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render("◉ ACTIVE ROOMS — 1-9 or click to jump · r search all")
 	parts = append(parts, secHead)
 	usedH++
@@ -1072,6 +1105,14 @@ func (m Model) renderFooter(w int) string {
 			Width(w).
 			Foreground(HexBright).
 			Render(m.input.View())
+	} else if m.searching {
+		composer = lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), true, false, false, false).
+			BorderForeground(HexAmber).
+			Background(HexSurface).
+			Width(w).
+			Foreground(HexBright).
+			Render(m.searchInput.View())
 	} else {
 		status := ""
 		if m.statusMsg != "" {
@@ -1081,11 +1122,13 @@ func (m Model) renderFooter(w int) string {
 			}
 			status = lipgloss.NewStyle().Foreground(col).Render("  │ " + m.statusMsg)
 		}
-		hintText := "1-9 filter peer · 0 all · v split/group · r/⌃K rooms · D dash · enter inspect · i compose · q quit"
+		hintText := "1-9 peer · / find · v view · r/⌃K rooms · D dash · c ctx · enter inspect · y copy · i msg · q quit"
 		if m.viewMode == viewDashboard {
 			hintText = "1-9 jump room · arrows move · enter open · r/⌃K search · D/esc back · q quit"
+		} else if m.contextOpen {
+			hintText = "c/esc close context · 1-9 peer · r rooms · enter inspect · i compose · q quit"
 		} else if m.inspecting {
-			hintText = "↑↓/wheel next/prev msg · [/] scroll detail · enter/esc close · v view · r rooms · q quit"
+			hintText = "↑↓/wheel msg · [/] scroll · y copy · enter/esc close · v view · c ctx · q quit"
 		}
 		hints := lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(max(10, w-2)).Render(hintText)
 		composer = lipgloss.NewStyle().
@@ -1098,6 +1141,57 @@ func (m Model) renderFooter(w int) string {
 			Render(hints + status)
 	}
 	return composer
+}
+
+func (m Model) renderContextDrawer(w, h int) string {
+	innerW := max(12, w-4)
+	innerH := max(1, h-2)
+
+	title := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render("◈ ROOM CONTEXT")
+	closeHint := lipgloss.NewStyle().Foreground(HexMuted).Render("c close")
+	gap := innerW - lipgloss.Width(title) - lipgloss.Width(closeHint)
+	if gap < 1 {
+		gap = 1
+	}
+	lines := []string{
+		lipgloss.NewStyle().MaxWidth(innerW).Render(title + strings.Repeat(" ", gap) + closeHint),
+		RenderDitherRule(innerW, ColPhosphor),
+		lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render(fmt.Sprintf("📌 PINNED CONTEXT (%d)", len(m.pins))),
+	}
+	if len(m.pins) == 0 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(innerW).Render("  none · relay pin set <key> <val>"))
+	} else {
+		for _, p := range m.pins {
+			lines = append(lines, lipgloss.NewStyle().Foreground(HexBright).Bold(true).MaxWidth(innerW).Render("  "+p.Key))
+			for _, wl := range wrapText(p.Value, max(8, innerW-4)) {
+				lines = append(lines, lipgloss.NewStyle().Foreground(HexText).MaxWidth(innerW).Render("    "+wl))
+			}
+		}
+	}
+	lines = append(lines, "", lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render(fmt.Sprintf("🔒 FILE CLAIMS (%d)", len(m.claims))))
+	if len(m.claims) == 0 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(innerW).Render("  none · relay claim <path> --as <id>"))
+	} else {
+		for _, c := range m.claims {
+			head := fmt.Sprintf("  %s ← %s", truncate(c.Path, max(6, innerW-len(c.Owner)-6)), c.Owner)
+			lines = append(lines, lipgloss.NewStyle().Foreground(harnessHex(c.OwnerHarness)).Bold(true).MaxWidth(innerW).Render(head))
+			if c.Note != "" {
+				lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("    "+truncate(c.Note, innerW-4)))
+			}
+		}
+	}
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(HexBorderAct).
+		Background(HexObsidian).
+		Width(w - 2).
+		Height(innerH).
+		MaxHeight(h).
+		Padding(0, 1).
+		Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) renderInspector(w, h int) string {

@@ -87,16 +87,25 @@ relay watch --style grouped         # default is split-column gutter; toggle liv
 relay watch --graphics kitty        # auto|kitty|off (or RELAY_GRAPHICS)
 ```
 
-Controls: `1`–`9` filter peer (sender or recipient) / `0` clear (click peer card works too), `v` toggle `split`/`grouped` Signal Log, `r` / `Ctrl+K` fuzzy room picker, `D` multi-room dashboard, `↑↓`/`jk`/wheel scroll, `G` jump to live, `enter` toggle right inspector drawer, `i` compose as `@human`, `f` filter kind, `p` phosphor pulse, `q` quit.
+Controls: `1`–`9` filter peer (sender or recipient) / `0` clear (click peer card works too), `/` search log, `c` room context drawer (pins & file claims), `y` yank selected message, `v` toggle `split`/`grouped` Signal Log, `r` / `Ctrl+K` fuzzy room picker, `D` multi-room dashboard, `↑↓`/`jk`/wheel scroll, `G` jump to live, `enter` toggle right inspector drawer, `i` compose as `@human`, `f` filter kind, `p` phosphor pulse, `q` quit.
+
+Use `--notify auto|bell|osc9|desktop|off` to configure human attention alerts on `@human` messages, open questions, and pings.
 
 ## Quickstart (CLI)
 
 ```bash
 relay join --dir . --name claude --harness claude --model opus --role "backend"
 relay join --dir . --name pi     --harness pi     --model sonnet --role "refactor"
+relay claim internal/auth/ --dir . --as claude --note "JWT refactor"
+relay pin set contract "POST /login -> {token, expires_in}" --dir . --from claude
 relay wait --dir . --as claude --after 1 --timeout 10m
 relay send pi "Updated auth/jwt.go:42-98; ready for review" --dir . --from claude --kind handoff --attach auth/jwt.go
 relay send @all "Migration complete" --dir . --from claude --kind status --no-reply
+relay export --dir . --format md --out handoff.md
+relay release --dir . --as claude --all
+relay doctor --check-update
+relay clean --dry-run --older-than 7d
+relay clean --auto-clean on --older-than 7d
 relay who --dir .
 relay inbox --dir . --as pi --peek
 relay log --dir . --last 20

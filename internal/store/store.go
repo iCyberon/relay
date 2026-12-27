@@ -248,6 +248,7 @@ func (s *Store) prunePeersLocked(roomPath string, peers map[string]Peer, st *roo
 	for _, id := range expiredIDs {
 		p := peers[id]
 		delete(peers, id)
+		s.releasePeerClaimsLocked(roomPath, p.ID)
 		changed = true
 		_, err := s.appendEventLocked(roomPath, st, Event{
 			Timestamp:   now,
@@ -374,6 +375,8 @@ func (s *Store) Join(room RoomMeta, req JoinRequest) (JoinResult, error) {
 			Room:   meta,
 			Peers:  sortedPeers(peers),
 			Cursor: ev.Seq,
+			Claims: sortedClaims(s.readClaimsLocked(roomPath)),
+			Pins:   sortedPins(s.readPinsLocked(roomPath)),
 		}
 		return nil
 	})
@@ -401,6 +404,7 @@ func (s *Store) Leave(room RoomMeta, peerID string) (Event, error) {
 			harness = p.Harness
 			delete(peers, peerID)
 		}
+		s.releasePeerClaimsLocked(roomPath, peerID)
 		ev, err := s.appendEventLocked(roomPath, &st, Event{
 			Timestamp:   now,
 			Type:        EventTypePeerLeft,

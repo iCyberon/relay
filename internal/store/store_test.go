@@ -358,3 +358,109 @@ func TestListRoomsRichSummary(t *testing.T) {
 		t.Fatalf("expected 2 recent timestamps, got %d", len(r.RecentTimestamps))
 	}
 }
+
+func TestClaimsConflictsAndAutoRelease(t *testing.T) {
+	st := New(t.TempDir())
+	room := RoomMeta{ID: "room-claims", Name: "claims"}
+	_, _ = st.Join(room, JoinRequest{Name: "claude", Harness: "claude"})
+	_, _ = st.Join(room, JoinRequest{Name: "codex", Harness: "codex"})
+
+	if _, err := st.Claim(room, ClaimRequest{Path: "internal/auth/", Owner: "claude", Note: "jwt refactor"}); err != nil {
+		t.Fatalf("claim dir: %v", err)
+	}
+	res, err := st.Claim(room, ClaimRequest{Path: "internal/auth/jwt.go", Owner: "codex"})
+	if !errors.Is(err, ErrClaimConflict) || res.Conflict == nil || res.Conflict.Owner != "claude" {
+		t.Fatalf("expected conflict with claude, got res=%+v err=%v", res, err)
+	}
+	if _, err := st.Claim(room, ClaimRequest{Path: "internal/auth/jwt.go", Owner: "codex", Force: true}); err != nil {
+		t.Fatalf("force claim: %v", err)
+	}
+	claims, err := st.Claims(room)
+	if err != nil || len(claims) != 1 || claims[0].Owner != "codex" {
+		t.Fatalf("unexpected claims after force: %+v err=%v", claims, err)
+	}
+
+	if _, err := st.Leave(room, "codex"); err != nil {
+		t.Fatal(err)
+	}
+	claims, _ = st.Claims(room)
+	if len(claims) != 0 {
+		t.Fatalf("expected claim auto-released on leave, got %+v", claims)
+	}
+}
+
+func TestPinsAndJoinSurfacesContext(t *testing.T) {
+	st := New(t.TempDir())
+	room := RoomMeta{ID: "room-pins", Name: "pins"}
+	if _, err := st.PinSet(room, "api-contract", "POST /login -> {token, expires_in}", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Claim(room, ClaimRequest{Path: "cmd/api/main.go", Owner: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := st.Join(room, JoinRequest{Name: "codex", Harness: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(j.Pins) != 1 || j.Pins[0].Key != "api-contract" || len(j.Claims) != 1 {
+		t.Fatalf("expected join to surface pins and claims, got %+v", j)
+	}
+	if err := st.PinDelete(room, "api-contract", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	pins, _ := st.Pins(room)
+	if len(pins) != 0 {
+		t.Fatalf("expected pin removed, got %+v", pins)
+	}
+}
+
+func TestCleanAndAdvice(t *testing.T) {
+	st := New(t.TempDir())
+	if d, err := ParseDurationDays("7d"); err != nil || d != 7*24*time.Hour {
+		t.Fatalf("ParseDurationDays(7d) = %v %v", d, err)
+	}
+
+	activeRoom := RoomMeta{ID: "room-active", Name: "active"}
+	_, _ = st.Join(activeRoom, JoinRequest{Name: "claude", Harness: "claude"})
+
+	for i := 0; i < 3; i++ {
+		idleRoom := RoomMeta{ID: "room-idle-" + string(rune('a'+i)), Name: "idle"}
+		_, _ = st.Send(idleRoom, SendRequest{From: "claude", To: "@all", Body: "done"})
+		_, _ = st.Leave(idleRoom, "claude")
+	}
+
+	cfg := StoreConfig{CleanOlderThan: "1ms"}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	adv, err := st.CheckCleanupAdvice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !adv.Suggest || adv.StaleCount != 3 {
+		t.Fatalf("expected cleanup suggestion for 3 stale rooms, got %+v", adv)
+	}
+	adv2, _ := st.CheckCleanupAdvice()
+	if adv2.Suggest {
+		t.Fatalf("expected suggestion throttled within 24h, got %+v", adv2)
+	}
+
+	dry, err := st.Clean(CleanOptions{OlderThan: time.Millisecond, DryRun: true})
+	if err != nil || len(dry.Removed) != 3 || dry.Kept != 1 {
+		t.Fatalf("unexpected dry-run clean: %+v err=%v", dry, err)
+	}
+
+	cfg.AutoClean = true
+	cfg.LastAutoClean = time.Time{}
+	_ = st.SaveConfig(cfg)
+	adv3, err := st.CheckCleanupAdvice()
+	if err != nil || adv3.AutoCleaned != 3 {
+		t.Fatalf("expected auto-clean of 3 idle rooms, got %+v err=%v", adv3, err)
+	}
+	rooms, _ := st.ListRooms()
+	if len(rooms) != 1 || rooms[0].Meta.ID != "room-active" {
+		t.Fatalf("expected only active room kept, got %+v", rooms)
+	}
+}

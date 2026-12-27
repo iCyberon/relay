@@ -34,8 +34,12 @@ type refreshMsg struct {
 	rooms  []store.RoomSummary
 	peers  []store.Peer
 	events []store.Event
+	claims []store.Claim
+	pins   []store.Pin
 	err    error
 }
+type clearAlertMsg struct{}
+type cleanupAdviceMsg store.CleanupAdvice
 type sendDoneMsg struct {
 	ev  store.Event
 	err error
@@ -78,6 +82,7 @@ type Config struct {
 	GraphicsMode   string
 	LogStyle       string
 	StartDashboard bool
+	NotifyMode     string
 }
 
 type Model struct {
@@ -94,6 +99,8 @@ type Model struct {
 	activeRoom   store.RoomMeta
 	peers        []store.Peer
 	events       []store.Event
+	claims       []store.Claim
+	pins         []store.Pin
 	lastSeenSeq  int64
 	activityHist []float64
 
@@ -106,7 +113,17 @@ type Model struct {
 	scrollOff     int
 	filterMode    int
 	inspecting    bool
+	contextOpen   bool
 	inspectScroll int
+
+	searching   bool
+	searchInput textinput.Model
+	searchQuery string
+
+	notifyMode      string
+	lastNotifyAt    time.Time
+	pendingAlertSeq string
+	cleanupAdvice   store.CleanupAdvice
 
 	pickerOpen  bool
 	pickerInput textinput.Model
@@ -142,6 +159,12 @@ func New(cfg Config) Model {
 	pi.Width = 48
 	pi.Prompt = " ⌕ "
 
+	si := textinput.New()
+	si.Placeholder = "Search messages, sender, kind, attachment…"
+	si.CharLimit = 120
+	si.Width = 48
+	si.Prompt = " / "
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	style := logStyleSplit
@@ -151,6 +174,10 @@ func New(cfg Config) Model {
 	vm := viewRoom
 	if cfg.StartDashboard {
 		vm = viewDashboard
+	}
+	nm := strings.TrimSpace(cfg.NotifyMode)
+	if nm == "" {
+		nm = "auto"
 	}
 
 	m := Model{
@@ -165,6 +192,8 @@ func New(cfg Config) Model {
 		autoFollow:    true,
 		input:         ti,
 		pickerInput:   pi,
+		searchInput:   si,
+		notifyMode:    nm,
 		kittyEnabled:  DetectKittyGraphics(cfg.GraphicsMode),
 		bannerSlot:    kittySlot{baseID: kittyBannerBaseID},
 		chartSlot:     kittySlot{baseID: kittyChartBaseID},
@@ -184,6 +213,7 @@ func New(cfg Config) Model {
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.refreshCmd(),
+		m.cleanupCheckCmd(),
 		animTickCmd(),
 		pollTickCmd(),
 	}
@@ -191,6 +221,20 @@ func (m Model) Init() tea.Cmd {
 		go runDemoTraffic(m.ctx, m.store, m.activeRoom)
 	}
 	return tea.Batch(cmds...)
+}
+
+func (m Model) cleanupCheckCmd() tea.Cmd {
+	st := m.store
+	if m.demoMode {
+		return nil
+	}
+	return func() tea.Msg {
+		adv, err := st.CheckCleanupAdvice()
+		if err != nil {
+			return nil
+		}
+		return cleanupAdviceMsg(adv)
+	}
 }
 
 func animTickCmd() tea.Cmd {
@@ -231,10 +275,14 @@ func (m Model) refreshCmd() tea.Cmd {
 		if err != nil {
 			return refreshMsg{rooms: rooms, peers: peers, err: err}
 		}
+		claims, _ := st.Claims(active)
+		pins, _ := st.Pins(active)
 		return refreshMsg{
 			rooms:  rooms,
 			peers:  peers,
 			events: evs,
+			claims: claims,
+			pins:   pins,
 		}
 	}
 }
@@ -364,6 +412,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case refreshTriggerMsg:
 		return m, tea.Batch(m.refreshCmd(), pollTickCmd())
 
+	case clearAlertMsg:
+		m.pendingAlertSeq = ""
+		return m, nil
+
+	case cleanupAdviceMsg:
+		m.cleanupAdvice = store.CleanupAdvice(msg)
+		if msg.Suggest || msg.AutoCleaned > 0 {
+			m.statusMsg = msg.Message
+			m.statusErr = false
+			return m, func() tea.Msg { return clearAlertMsg{} }
+		}
+		return m, nil
+
 	case refreshMsg:
 		if msg.err != nil {
 			m.statusMsg = msg.err.Error()
@@ -384,6 +445,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.peers = msg.peers
+		m.claims = msg.claims
+		m.pins = msg.pins
 
 		prevSeq := m.lastSeenSeq
 		m.events = msg.events
@@ -394,6 +457,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if ev.Seq > prevSeq {
 						m.spawnPulseForEvent(ev)
 						m.bumpActivity(ev)
+						if title, body, ok := ShouldNotifyEvent(ev); ok && time.Since(m.lastNotifyAt) >= 5*time.Second {
+							m.lastNotifyAt = time.Now()
+							m.pendingAlertSeq += SendNotification(m.notifyMode, title, body)
+						}
 					}
 				}
 			} else if prevSeq == 0 {
@@ -417,6 +484,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			buckets, _, _ := m.globalActivityBuckets(36)
 			chartW := max(20, m.width-6)
 			m.syncKittyChart(chartW, 4, buckets)
+		}
+		if m.pendingAlertSeq != "" {
+			return m, func() tea.Msg { return clearAlertMsg{} }
 		}
 		return m, nil
 
@@ -493,6 +563,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		if m.searching {
+			switch msg.String() {
+			case "esc":
+				m.searching = false
+				m.searchQuery = ""
+				m.searchInput.SetValue("")
+				m.searchInput.Blur()
+				m.ensureValidSelection()
+				return m, nil
+			case "enter":
+				m.searching = false
+				m.searchQuery = strings.TrimSpace(m.searchInput.Value())
+				m.searchInput.Blur()
+				m.ensureValidSelection()
+				return m, nil
+			case "ctrl+c":
+				m.cancel()
+				return m, tea.Quit
+			}
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			m.searchQuery = strings.TrimSpace(m.searchInput.Value())
+			m.ensureValidSelection()
+			return m, cmd
+		}
+
 		if msg.String() == "ctrl+c" {
 			m.cancel()
 			return m, tea.Quit
@@ -562,11 +658,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.inspectScroll = 0
 				return m, nil
 			}
+			if m.contextOpen {
+				m.contextOpen = false
+				return m, nil
+			}
+			if m.searchQuery != "" {
+				m.searchQuery = ""
+				m.searchInput.SetValue("")
+				m.ensureValidSelection()
+				return m, nil
+			}
 			if m.viewMode == viewDashboard {
 				m.viewMode = viewRoom
 				return m, nil
 			}
-		case "i", "/":
+		case "/":
+			if m.viewMode == viewRoom {
+				m.searching = true
+				m.searchInput.SetValue(m.searchQuery)
+				m.searchInput.Focus()
+				return m, textinput.Blink
+			}
+		case "i":
 			if m.viewMode == viewRoom {
 				if m.activeRoom.ID == "" {
 					m.statusMsg = "no active room"
@@ -657,6 +770,7 @@ func (m Model) updateRoomKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.ensureValidSelection()
 			m.statusMsg = "peer filter cleared"
 			m.statusErr = false
+			return m, func() tea.Msg { return clearAlertMsg{} }
 		}
 	case "v":
 		if m.logStyle == logStyleSplit {
@@ -714,9 +828,31 @@ func (m Model) updateRoomKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.autoFollow = true
 		m.scrollOff = 0
 		m.inspectScroll = 0
+	case "c":
+		m.contextOpen = !m.contextOpen
+		if m.contextOpen {
+			m.inspecting = false
+		}
+	case "y":
+		filtered := m.filteredEvents()
+		if len(filtered) > 0 {
+			ev := filtered[clampInt(m.selected, 0, len(filtered)-1)]
+			osc52, err := CopyToClipboard(ev.Body)
+			m.pendingAlertSeq += osc52
+			if err != nil {
+				m.statusMsg = fmt.Sprintf("yanked #%d (osc52)", ev.Seq)
+			} else {
+				m.statusMsg = fmt.Sprintf("copied #%d to clipboard", ev.Seq)
+			}
+			m.statusErr = false
+			return m, func() tea.Msg { return clearAlertMsg{} }
+		}
 	case "enter":
 		if len(m.filteredEvents()) > 0 {
 			m.inspecting = !m.inspecting
+			if m.inspecting {
+				m.contextOpen = false
+			}
 			m.inspectScroll = 0
 		}
 	}
@@ -1032,18 +1168,33 @@ func (m Model) filteredEvents() []store.Event {
 	default:
 		base = m.events
 	}
-	if len(m.selectedPeers) == 0 {
+	if len(m.selectedPeers) > 0 {
+		peerFiltered := make([]store.Event, 0, len(base))
+		for _, ev := range base {
+			if m.selectedPeers[ev.From] || (ev.To != "" && ev.To != "@all" && m.selectedPeers[ev.To]) {
+				peerFiltered = append(peerFiltered, ev)
+			}
+		}
+		base = peerFiltered
+	}
+	q := strings.ToLower(strings.TrimSpace(m.searchQuery))
+	if q == "" {
 		return base
 	}
 	out := make([]store.Event, 0, len(base))
 	for _, ev := range base {
-		if m.selectedPeers[ev.From] {
+		if strings.Contains(strings.ToLower(ev.Body), q) ||
+			strings.Contains(strings.ToLower(ev.From), q) ||
+			strings.Contains(strings.ToLower(ev.To), q) ||
+			strings.Contains(strings.ToLower(ev.Kind), q) {
 			out = append(out, ev)
 			continue
 		}
-		if ev.To != "" && ev.To != "@all" && m.selectedPeers[ev.To] {
-			out = append(out, ev)
-			continue
+		for _, a := range ev.Attachments {
+			if strings.Contains(strings.ToLower(a), q) {
+				out = append(out, ev)
+				break
+			}
 		}
 	}
 	return out

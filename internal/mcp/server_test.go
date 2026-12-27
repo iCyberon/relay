@@ -26,6 +26,11 @@ func TestMCPServeRoundTrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"relay_wait","arguments":{"room":"mcp-demo","as":"codex","timeout":"40ms"}}}`,
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"relay_ping","arguments":{"room":"mcp-demo","from":"claude","to":"codex"}}}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"relay_pong","arguments":{"room":"mcp-demo","as":"codex","note":"still working"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"relay_claim","arguments":{"room":"mcp-demo","as":"claude","path":"internal/auth/"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"relay_claims","arguments":{"room":"mcp-demo"}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"relay_release","arguments":{"room":"mcp-demo","as":"claude","all":true}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"relay_pin_set","arguments":{"room":"mcp-demo","from":"claude","key":"port","value":"8080"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"relay_pins","arguments":{"room":"mcp-demo"}}}`,
 	}
 
 	input := strings.Join(requests, "\n") + "\n"
@@ -35,8 +40,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 11 {
-		t.Fatalf("expected 11 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
+	if len(lines) != 16 {
+		t.Fatalf("expected 16 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
 	}
 
 	var initResp struct {
@@ -63,8 +68,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("parse list resp: %v", err)
 	}
-	if len(listResp.Result.Tools) != 9 {
-		t.Fatalf("expected 9 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 15 {
+		t.Fatalf("expected 15 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	if !strings.Contains(lines[5], "schema ready") {
@@ -75,5 +80,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(lines[9], "peer.ping") || !strings.Contains(lines[10], "still working") {
 		t.Fatalf("expected ping/pong responses, got:\n%s\n%s", lines[9], lines[10])
+	}
+	if !strings.Contains(lines[12], "internal/auth/") || !strings.Contains(lines[15], "8080") {
+		t.Fatalf("expected claims/pins responses, got:\n%s\n%s", lines[12], lines[15])
 	}
 }

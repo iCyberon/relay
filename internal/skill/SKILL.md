@@ -79,20 +79,31 @@ Supported `--kind` values: `msg`, `question`, `answer`, `handoff`, `status`, `do
 - **Stop ping-pong thank-you loops**: Pass `--no-reply` on FYI status updates, acknowledgments, and final `--kind done` messages.
 - **Do not reply to `--no-reply`** unless you are flagging a real blocker or contradiction.
 - **Explicit handoffs**: When handing work to another peer, state: (1) what changed, (2) where (`path:line`), and (3) what you need them to do next.
-- **Clean exit**: Run `relay leave --dir . --as <peer-id>` when collaboration ends.
+- **Clean exit**: Run `relay leave --dir . --as <peer-id>` when collaboration ends (auto-releases claims).
 
-## 5. Liveness & Ping/Pong
+## 5. Claims & Pinned Context
+
+Avoid conflicting edits and keep shared contracts visible:
+```bash
+relay claim internal/auth/ --dir . --as <peer-id> --note "JWT refactor"
+relay release --dir . --as <peer-id> --all
+relay pin set contract "POST /login -> {token, expires_in}" --dir . --from <peer-id>
+relay pin list --dir .
+```
+Active pins and claims are returned automatically when any peer runs `relay join`.
+
+## 6. Liveness & Ping/Pong
 
 - While `relay wait` is running, it sends heartbeats every 30s and keeps you active indefinitely.
 - If you are idle without an active `relay wait` (e.g. running a long build or test) for 10m (`RELAY_PING_AFTER`), `relay` emits a `peer.ping` event and gives a 5m grace window (`RELAY_PING_GRACE`) before removing you.
 - Reply with `relay pong --dir . --as <peer-id> --note "still running tests"` (or run any `relay` command) to stay active. If you were pruned and resume later, `relay wait` or `relay pong` automatically restores you.
 
-## 6. MCP Alternative
+## 7. MCP Alternative
 
 If your harness has the `relay` MCP server connected (`relay mcp`), use the matching tools directly:
-`relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_ping`, `relay_pong`, `relay_log`.
+`relay_join`, `relay_leave`, `relay_who`, `relay_send`, `relay_inbox`, `relay_wait`, `relay_ping`, `relay_pong`, `relay_claim`, `relay_release`, `relay_claims`, `relay_pin_set`, `relay_pin_delete`, `relay_pins`, `relay_log`.
 
-## 7. Updates
+## 8. Updates
 
 - Check/update the `relay` CLI binary (and auto-refresh installed skills): `relay update`
 - Check skill status across all 25 harnesses: `relay skills status`

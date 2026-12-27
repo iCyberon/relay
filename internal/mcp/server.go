@@ -383,6 +383,139 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		}
 		return jsonResult(ev)
 
+	case "relay_claim":
+		var a struct {
+			Room  string `json:"room"`
+			Dir   string `json:"dir"`
+			As    string `json:"as"`
+			Path  string `json:"path"`
+			Note  string `json:"note"`
+			Force bool   `json:"force"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		res, err := st.Claim(room, store.ClaimRequest{
+			Path:  a.Path,
+			Owner: a.As,
+			Note:  a.Note,
+			Force: a.Force,
+		})
+		if errors.Is(err, store.ErrClaimConflict) {
+			return jsonResult(map[string]any{"status": "conflict", "conflict": res.Conflict, "error": err.Error()})
+		}
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(res)
+
+	case "relay_release":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			As   string `json:"as"`
+			Path string `json:"path"`
+			All  bool   `json:"all"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		released, err := st.Release(room, a.As, a.Path, a.All)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(map[string]any{"released": released})
+
+	case "relay_claims":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		claims, err := st.Claims(room)
+		if err != nil {
+			return errResult(err)
+		}
+		if claims == nil {
+			claims = []store.Claim{}
+		}
+		return jsonResult(map[string]any{"room": room.ID, "claims": claims})
+
+	case "relay_pin_set":
+		var a struct {
+			Room  string `json:"room"`
+			Dir   string `json:"dir"`
+			From  string `json:"from"`
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		pin, err := st.PinSet(room, a.Key, a.Value, a.From)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(pin)
+
+	case "relay_pin_delete":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+			From string `json:"from"`
+			Key  string `json:"key"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		if err := st.PinDelete(room, a.Key, a.From); err != nil {
+			return errResult(err)
+		}
+		return jsonResult(map[string]any{"deleted": a.Key})
+
+	case "relay_pins":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		pins, err := st.Pins(room)
+		if err != nil {
+			return errResult(err)
+		}
+		if pins == nil {
+			pins = []store.Pin{}
+		}
+		return jsonResult(map[string]any{"room": room.ID, "pins": pins})
+
 	case "relay_log":
 		var a struct {
 			Room string `json:"room"`
@@ -556,6 +689,74 @@ func toolDefinitions() []toolDefinition {
 					"note": map[string]any{"type": "string", "description": "Optional status note"},
 				}),
 				"required": []string{"as"},
+			},
+		},
+		{
+			Name:        "relay_claim",
+			Description: "Claim an advisory lock on a file or directory path in the room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":    map[string]any{"type": "string", "description": "Owner peer ID"},
+					"path":  map[string]any{"type": "string", "description": "File or directory path (trailing / for dir)"},
+					"note":  map[string]any{"type": "string", "description": "Optional reason/task note"},
+					"force": map[string]any{"type": "boolean", "description": "Override conflicting claim"},
+				}),
+				"required": []string{"as", "path"},
+			},
+		},
+		{
+			Name:        "relay_release",
+			Description: "Release one or all advisory claims owned by a peer.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":   map[string]any{"type": "string", "description": "Owner peer ID"},
+					"path": map[string]any{"type": "string", "description": "Claim path to release"},
+					"all":  map[string]any{"type": "boolean", "description": "Release all claims held by peer"},
+				}),
+				"required": []string{"as"},
+			},
+		},
+		{
+			Name:        "relay_claims",
+			Description: "List active advisory file/area claims in the room.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": roomProps,
+			},
+		},
+		{
+			Name:        "relay_pin_set",
+			Description: "Pin a shared key/value context entry to the room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"from":  map[string]any{"type": "string", "description": "Author peer ID"},
+					"key":   map[string]any{"type": "string", "description": "Short key slug"},
+					"value": map[string]any{"type": "string", "description": "Pinned value"},
+				}),
+				"required": []string{"key", "value"},
+			},
+		},
+		{
+			Name:        "relay_pin_delete",
+			Description: "Delete a pinned key from the room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"from": map[string]any{"type": "string", "description": "Author peer ID"},
+					"key":  map[string]any{"type": "string", "description": "Pin key to remove"},
+				}),
+				"required": []string{"key"},
+			},
+		},
+		{
+			Name:        "relay_pins",
+			Description: "List pinned context entries in the room.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": roomProps,
 			},
 		},
 		{
