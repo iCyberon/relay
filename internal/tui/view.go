@@ -22,12 +22,6 @@ func (m Model) View() string {
 	}
 
 	prefix := m.pendingAlertSeq
-	if m.kittyEnabled {
-		bs := m.bannerSlot
-		prefix += bs.drainEscapes()
-		cs := m.chartSlot
-		prefix += cs.drainEscapes()
-	}
 
 	banner := m.renderHeader(w)
 	footer := m.renderFooter(w)
@@ -42,7 +36,9 @@ func (m Model) View() string {
 	}
 
 	var body string
-	if m.viewMode == viewDashboard {
+	if m.viewMode == viewSettings {
+		body = m.renderSettings(w, bodyH)
+	} else if m.viewMode == viewDashboard {
 		body = m.renderDashboard(w, bodyH)
 	} else if drawerOpen {
 		switch {
@@ -88,12 +84,7 @@ func (m Model) View() string {
 }
 
 func (m Model) renderHeader(w int) string {
-	var banner string
-	if m.kittyEnabled && m.bannerSlot.activeID > 0 {
-		banner = KittyPlaceholderGrid(m.bannerSlot.activeID, w, 3)
-	} else {
-		banner = RenderSignalBanner(w, 3, m.phase, m.pulses)
-	}
+	banner := RenderSignalBanner(w, 3, m.phase, m.pulses)
 
 	roomLabel := "NO ROOM"
 	if m.activeRoom.Name != "" {
@@ -138,10 +129,15 @@ func (m Model) renderHeader(w int) string {
 		dashStyle = lipgloss.NewStyle().Foreground(HexAmber).Bold(true)
 	}
 	dashTag := dashStyle.Render(fmt.Sprintf("▦ %d/%d ROOMS (D)", len(active), len(m.rooms)))
+	setStyle := lipgloss.NewStyle().Foreground(HexMuted)
+	if m.viewMode == viewSettings {
+		setStyle = lipgloss.NewStyle().Foreground(HexAmber).Bold(true)
+	}
+	setTag := setStyle.Render(" · ⚙ (S)")
 	stats := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render(
 		fmt.Sprintf(" · %d PEERS · #%d", len(m.peers), m.lastSeenSeq),
 	)
-	rightStats := dashTag + stats
+	rightStats := dashTag + setTag + stats
 
 	gap := w - lipgloss.Width(title) - lipgloss.Width(rightStats)
 	if gap < 1 {
@@ -891,12 +887,7 @@ func (m Model) renderDashboard(w, h int) string {
 	kpiRow := lipgloss.JoinHorizontal(lipgloss.Top, t1, " ", t2, " ", t3, " ", t4)
 
 	chartInnerW := max(16, w-4)
-	var chartBody string
-	if m.kittyEnabled && m.chartSlot.activeID > 0 {
-		chartBody = KittyPlaceholderGrid(m.chartSlot.activeID, chartInnerW, 4)
-	} else {
-		chartBody = RenderBrailleWave(buckets, chartInnerW, 4, m.phase)
-	}
+	chartBody := RenderBrailleWave(buckets, chartInnerW, 4, m.phase)
 	chartHead := lipgloss.NewStyle().Foreground(HexAmber).Bold(true).Render("∿ GLOBAL ACTIVITY (60m)") +
 		"  " + lipgloss.NewStyle().Foreground(HexMuted).Render(fmt.Sprintf("%d msgs · peak %d", msgsHour, peak))
 	chartBox := lipgloss.NewStyle().
@@ -1126,6 +1117,14 @@ func (m Model) renderFooter(w int) string {
 			Width(w).
 			Foreground(HexBright).
 			Render(m.searchInput.View())
+	} else if m.settingsEditing {
+		composer = lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), true, false, false, false).
+			BorderForeground(HexAmber).
+			Background(HexSurface).
+			Width(w).
+			Foreground(HexBright).
+			Render(m.settingsInput.View())
 	} else {
 		status := ""
 		if m.statusMsg != "" {
@@ -1135,12 +1134,14 @@ func (m Model) renderFooter(w int) string {
 			}
 			status = lipgloss.NewStyle().Foreground(col).Render("  │ " + m.statusMsg)
 		}
-		hintText := "1-9 peer · / find · v view · r/⌃K rooms · D dash · c ctx · enter inspect · y copy · i msg · q quit"
+		hintText := "1-9 peer · / find · v view · r/⌃K rooms · D dash · S set · c ctx · enter inspect · y copy · i msg · q quit"
 		if m.rexEnabled && m.viewMode == viewRoom {
-			hintText = "1-9 peer · / find · v view · r/⌃K rooms · D dash · c ctx · o pane · enter inspect · y copy · i msg · q quit"
+			hintText = "1-9 peer · / find · v view · r/⌃K rooms · D dash · S set · c ctx · o pane · enter · y · i · q"
 		}
-		if m.viewMode == viewDashboard {
-			hintText = "1-9 jump room · arrows move · enter open · r/⌃K search · D/esc back · q quit"
+		if m.viewMode == viewSettings {
+			hintText = "↑↓ select · enter/space edit · b board · P room page · H hub page · S/esc back · q quit"
+		} else if m.viewMode == viewDashboard {
+			hintText = "1-9 jump room · arrows move · enter open · r/⌃K search · S set · D/esc back · q quit"
 		} else if m.contextOpen {
 			hintText = "c/esc close context · 1-9 peer · r rooms · enter inspect · i compose · q quit"
 		} else if m.inspecting {

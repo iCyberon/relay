@@ -68,8 +68,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("parse list resp: %v", err)
 	}
-	if len(listResp.Result.Tools) != 15 {
-		t.Fatalf("expected 15 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 18 {
+		t.Fatalf("expected 18 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	if !strings.Contains(lines[5], "schema ready") {

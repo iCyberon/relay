@@ -84,7 +84,6 @@ relay watch --demo                  # simulated multi-room + multi-agent session
 relay watch --dir .                 # live room for the current git repo
 relay watch --dashboard             # start in multi-room overview dashboard
 relay watch --style grouped         # default is split-column gutter; toggle live with 'v'
-relay watch --graphics kitty        # auto|kitty|off (or RELAY_GRAPHICS)
 ```
 
 Controls: `1`–`9` filter peer (sender or recipient) / `0` clear (click peer card works too), `/` search log, `c` room context drawer (pins & file claims), `y` yank selected message, `v` toggle `split`/`grouped` Signal Log, `r` / `Ctrl+K` fuzzy room picker, `D` multi-room dashboard, `↑↓`/`jk`/wheel scroll, `G` jump to live, `enter` toggle right inspector drawer, `i` compose as `@human`, `f` filter kind, `p` phosphor pulse, `q` quit.
@@ -152,6 +151,25 @@ When running inside [Rex](https://www.superlogical.com/rex/docs), `relay` automa
   relay rex open [--split right|left|above|below|tab] [--ratio 35] [--dashboard] [--focus]
   relay rex focus <peer-id>
   relay rex capture <peer-id> [--lines 60]
+  ```
+
+## Minamo Integration
+
+Relay can stream high-signal room events, live room boards, and workspace/room pages into [Minamo](https://minamo.live).
+
+- **Key discovery** (first match wins, never printed or logged): `MINAMO_KEY` env → `relay minamo config --key` → `minamo-connect` saved key (macOS Keychain `"Minamo MCP"` / Linux `~/.config/minamo/<host>.key`).
+- **Auto-publish modes**: `high-signal` (default: `@human`, `question`, `handoff`, `done`, `peer.ping`, pins), `all`, or `manual`.
+- **Two-way `@human` questions**: `@human` and `question` events attach a Minamo `question` payload and auto-resolve when answered in Relay; `relay minamo bridge` polls Minamo for iPhone replies and delivers them back into the room as `@human`.
+- **TUI Settings**: Press `S` (or `,`) from any room or the Dashboard to configure Minamo (enable, mode, API URL, stream ID, masked key), auto-clean, log layout, and alerts — and trigger `b` (start/end room board), `P` (sync room page), or `H` (sync hub page).
+- **Commands**:
+  ```bash
+  relay minamo status [--json]
+  relay minamo config --enable [--mode high-signal|all|manual] [--api-url https://api.minamo.live] [--stream <id>]
+  relay minamo send --title "Deploy ready" --body "Markdown / Mermaid / diff" [--question] [--seq <n>]
+  relay minamo sync [--last 25] [--all]
+  relay minamo bridge [--poll 5s]
+  relay minamo board [start|status|end] [--title "..."] [--until <rfc3339>]
+  relay minamo page [sync|status|comments|reply] [--hub] [--notify]
   ```
 
 ## Storage

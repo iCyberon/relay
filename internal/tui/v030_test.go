@@ -30,7 +30,6 @@ func TestSearchContextDrawerAndYank(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-v03", Name: "v03"},
-		GraphicsMode: "off",
 		NotifyMode:   "off",
 	})
 	m.width = 130

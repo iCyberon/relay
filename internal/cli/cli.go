@@ -19,6 +19,7 @@ import (
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
 	"github.com/icyberon/relay/internal/mcp"
+	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
 	"github.com/icyberon/relay/internal/store"
@@ -80,6 +81,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdDoctor(rest, stdout, stderr)
 	case "rex":
 		return cmdRex(rest, stdout, stderr)
+	case "minamo":
+		return cmdMinamo(rest, stdout, stderr)
 	case "mcp":
 		return cmdMCP(rest, stdin, stdout, stderr)
 	case "install-skill":
@@ -139,10 +142,9 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("watch", stderr)
 	var cf commonFlags
 	var demo, startDash bool
-	var graphicsMode, logStyle, notifyMode string
+	var logStyle, notifyMode string
 	addCommonFlags(fs, &cf)
 	fs.BoolVar(&demo, "demo", false, "launch TUI with simulated multi-agent traffic in an isolated temp store")
-	fs.StringVar(&graphicsMode, "graphics", "auto", "graphics mode: auto|kitty|off")
 	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
 	fs.StringVar(&notifyMode, "notify", "auto", "attention alerts: auto|bell|osc9|desktop|off")
 	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
@@ -187,7 +189,6 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 		InitialRoom:    room,
 		DemoMode:       demo,
 		HasTarget:      hasTarget,
-		GraphicsMode:   graphicsMode,
 		LogStyle:       logStyle,
 		StartDashboard: startDash,
 		NotifyMode:     notifyMode,
@@ -357,7 +358,8 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "relay send: %v\n", err)
 		return ExitErr
 	}
-	ev, err := store.New(cf.storeDir).Send(room, store.SendRequest{
+	st := store.New(cf.storeDir)
+	ev, err := st.Send(room, store.SendRequest{
 		From:        from,
 		FromHarness: harness,
 		To:          to,
@@ -371,6 +373,7 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "relay send: %v\n", err)
 		return ExitErr
 	}
+	minamo.MaybeAutoPublish(st, room, ev)
 	if cf.asJSON {
 		writeJSON(stdout, ev)
 		return ExitOK
@@ -401,11 +404,13 @@ func cmdPing(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "relay ping: %v\n", err)
 		return ExitErr
 	}
-	ev, err := store.New(cf.storeDir).Ping(room, from, target)
+	st := store.New(cf.storeDir)
+	ev, err := st.Ping(room, from, target)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay ping: %v\n", err)
 		return ExitErr
 	}
+	minamo.MaybeAutoPublish(st, room, ev)
 	if cf.asJSON {
 		writeJSON(stdout, ev)
 		return ExitOK
@@ -793,6 +798,11 @@ func cmdPin(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "relay pin set: %v\n", err)
 			return ExitErr
+		}
+		if cfg := st.LoadConfig(); cfg.Minamo.Enabled || os.Getenv("RELAY_MINAMO") == "1" {
+			if evs, _, lErr := st.Log(room, 1); lErr == nil && len(evs) > 0 && evs[0].Type == store.EventTypePin {
+				minamo.MaybeAutoPublish(st, room, evs[0])
+			}
 		}
 		if cf.asJSON {
 			writeJSON(stdout, pin)
@@ -1300,7 +1310,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `relay — daemonless multi-agent messaging hub for Claude Code, Codex CLI & Antigravity
 
 Usage:
-  relay [watch] [--demo] [--dashboard] [--style split|grouped] [--graphics auto|kitty|off] [--notify auto|bell|osc9|desktop|off]
+  relay [watch] [--demo] [--dashboard] [--style split|grouped] [--notify auto|bell|osc9|desktop|off]
   relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster, pins, claims & cursor
   relay leave --as <id>                                 Leave a room (auto-releases claims)
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)
@@ -1319,6 +1329,8 @@ Usage:
   relay log [--last 20]                                 Show recent room transcript
   relay rooms                                           List known rooms
   relay rex [status|open|focus|capture]                 Rex terminal integration & pane control
+  relay minamo [status|config|send|sync|bridge|board|page]
+                                                        Minamo rich events, boards & pages
   relay mcp                                             Run stdio MCP server
   relay harnesses                                       List all 25 supported harnesses & detection status
   relay skills [status|install|update]                  Inspect, install, or update SKILL.md files

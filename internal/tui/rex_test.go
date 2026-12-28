@@ -18,7 +18,6 @@ func TestRexOSC7501Transitions(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  room,
-		GraphicsMode: "off",
 		NotifyMode:   "auto",
 		RexMode:      "on",
 	})
@@ -91,7 +90,6 @@ func TestRexOSC7577AndDemoSuppression(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  room,
-		GraphicsMode: "off",
 		RexMode:      "on",
 	})
 	next, _ := m.Update(refreshMsg{rooms: []store.RoomSummary{{Meta: room}}})
@@ -104,7 +102,6 @@ func TestRexOSC7577AndDemoSuppression(t *testing.T) {
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  room,
 		DemoMode:     true,
-		GraphicsMode: "off",
 		RexMode:      "on",
 	})
 	next, _ = demo.Update(refreshMsg{rooms: []store.RoomSummary{{Meta: room}}})
@@ -125,7 +122,6 @@ func TestRexJumpKeyWithoutBlockAndNotifyAuto(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-jump", Name: "jump"},
-		GraphicsMode: "off",
 		RexMode:      "on",
 	})
 	m.peers = []store.Peer{{ID: "codex", Harness: "codex", Status: store.StatusActive, LastSeen: now}}

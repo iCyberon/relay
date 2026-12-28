@@ -114,7 +114,21 @@ relay rex focus <peer-id>             # Focus a peer's Rex pane
 relay rex capture <peer-id> --lines 60
 ```
 
-## 9. Updates
+## 9. Minamo Integration (Optional)
+
+When configured (`relay minamo config --enable` or `RELAY_MINAMO=1`), Relay auto-publishes high-signal events (`@human`, `question`, `handoff`, `done`, `peer.ping`, pins) to Minamo using `MINAMO_KEY`, config, or `minamo-connect`'s saved key:
+
+```bash
+relay minamo status
+relay minamo send --title "Summary" --body "Rich Markdown / Mermaid / diff" [--question]
+relay minamo board start --dir .      # Live board (steps, updates metric, questions, latest)
+relay minamo page sync --dir .        # Live room page (--hub for multi-room overview)
+relay minamo bridge --dir .           # Sync events & deliver Minamo question answers to @human
+```
+
+MCP tools: `relay_minamo_publish`, `relay_minamo_board`, `relay_minamo_page_sync`.
+
+## 10. Updates
 
 - Check/update the `relay` CLI binary (and auto-refresh installed skills): `relay update`
 - Check skill status across all 25 harnesses: `relay skills status`

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/store"
 )
 
@@ -258,6 +259,7 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
+		minamo.MaybeAutoPublish(st, room, ev)
 		return jsonResult(ev)
 
 	case "relay_inbox":
@@ -368,6 +370,7 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
+		minamo.MaybeAutoPublish(st, room, ev)
 		return jsonResult(ev)
 
 	case "relay_pong":
@@ -481,6 +484,11 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
+		if cfg := st.LoadConfig(); cfg.Minamo.Enabled || os.Getenv("RELAY_MINAMO") == "1" {
+			if evs, _, lErr := st.Log(room, 1); lErr == nil && len(evs) > 0 && evs[0].Type == store.EventTypePin {
+				minamo.MaybeAutoPublish(st, room, evs[0])
+			}
+		}
 		return jsonResult(pin)
 
 	case "relay_pin_delete":
@@ -522,6 +530,190 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 			pins = []store.Pin{}
 		}
 		return jsonResult(map[string]any{"room": room.ID, "pins": pins})
+
+	case "relay_minamo_publish":
+		var a struct {
+			Room      string `json:"room"`
+			Dir       string `json:"dir"`
+			Title     string `json:"title"`
+			Body      string `json:"body"`
+			Kind      string `json:"kind"`
+			Seq       int64  `json:"seq"`
+			Attention *int   `json:"attention"`
+			Question  bool   `json:"question"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		cfg := st.LoadConfig().Minamo
+		resolved, err := minamo.ResolveKey(cfg)
+		if err != nil {
+			return errResult(err)
+		}
+		if resolved.Key == "" {
+			return errResult(errors.New("no Minamo key configured"))
+		}
+		client := minamo.NewClient(resolved, cfg.StreamID)
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if a.Seq > 0 {
+			evs, _, err := st.Log(room, 500)
+			if err != nil {
+				return errResult(err)
+			}
+			for i := range evs {
+				if evs[i].Seq == a.Seq {
+					res, err := minamo.PublishRelayEvent(pctx, client, st, room, evs[i])
+					if err != nil {
+						return errResult(err)
+					}
+					return jsonResult(res)
+				}
+			}
+			return errResult(fmt.Errorf("event #%d not found", a.Seq))
+		}
+		if strings.TrimSpace(a.Title) == "" && strings.TrimSpace(a.Body) == "" {
+			return errResult(errors.New("title, body, or seq is required"))
+		}
+		body := a.Body
+		if body == "" {
+			body = a.Title
+		}
+		kind := a.Kind
+		if kind == "" {
+			kind = store.KindStatus
+		}
+		ev := store.Event{
+			Seq:         time.Now().UnixNano(),
+			Timestamp:   time.Now().UTC(),
+			Type:        store.EventTypeMsg,
+			From:        "relay",
+			FromHarness: "relay",
+			To:          "@all",
+			Kind:        kind,
+			Body:        body,
+		}
+		peers, _, _ := st.Who(room)
+		claims, _ := st.Claims(room)
+		pins, _ := st.Pins(room)
+		rs := minamo.LoadRoomState(st, room.ID)
+		payload := minamo.BuildRichEvent(room, ev, peers, claims, pins, rs)
+		if a.Title != "" {
+			payload.Data["title"] = a.Title
+		}
+		if a.Attention != nil {
+			payload.Data["attention"] = *a.Attention
+		}
+		if a.Question {
+			payload.Question = &minamo.Question{Kind: "text", Placeholder: "Reply in Minamo"}
+			if a.Attention == nil {
+				payload.Data["attention"] = 1
+			}
+		}
+		res, err := client.PublishEvent(pctx, payload)
+		if err != nil {
+			return errResult(err)
+		}
+		if res.StreamID != "" {
+			rs.StreamID = res.StreamID
+		}
+		if payload.Question != nil {
+			if rs.OpenQuestions == nil {
+				rs.OpenQuestions = map[string]int64{}
+			}
+			rs.OpenQuestions[payload.ID] = 0
+		}
+		_ = minamo.SaveRoomState(st, room.ID, rs)
+		return jsonResult(res)
+
+	case "relay_minamo_board":
+		var a struct {
+			Room   string `json:"room"`
+			Dir    string `json:"dir"`
+			Action string `json:"action"`
+			Title  string `json:"title"`
+			Until  string `json:"until"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		action := strings.ToLower(strings.TrimSpace(a.Action))
+		if action == "" || action == "status" {
+			return jsonResult(minamo.LoadRoomState(st, room.ID))
+		}
+		cfg := st.LoadConfig().Minamo
+		resolved, err := minamo.ResolveKey(cfg)
+		if err != nil {
+			return errResult(err)
+		}
+		if resolved.Key == "" {
+			return errResult(errors.New("no Minamo key configured"))
+		}
+		client := minamo.NewClient(resolved, cfg.StreamID)
+		bctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		switch action {
+		case "start", "create":
+			b, rs, err := minamo.StartRoomBoard(bctx, client, st, room, a.Title, a.Until)
+			if err != nil {
+				return errResult(err)
+			}
+			return jsonResult(map[string]any{"board": b, "state": rs})
+		case "end", "stop":
+			b, rs, err := minamo.EndRoomBoard(bctx, client, st, room)
+			if err != nil {
+				return errResult(err)
+			}
+			return jsonResult(map[string]any{"board": b, "state": rs})
+		default:
+			return errResult(fmt.Errorf("unknown board action %q (want status|start|end)", a.Action))
+		}
+
+	case "relay_minamo_page_sync":
+		var a struct {
+			Room   string `json:"room"`
+			Dir    string `json:"dir"`
+			Hub    bool   `json:"hub"`
+			Notify bool   `json:"notify"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		cfg := st.LoadConfig().Minamo
+		resolved, err := minamo.ResolveKey(cfg)
+		if err != nil {
+			return errResult(err)
+		}
+		if resolved.Key == "" {
+			return errResult(errors.New("no Minamo key configured"))
+		}
+		client := minamo.NewClient(resolved, cfg.StreamID)
+		pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if a.Hub {
+			res, err := minamo.SyncHubPage(pctx, client, st, a.Notify)
+			if err != nil {
+				return errResult(err)
+			}
+			return jsonResult(res)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		res, err := minamo.SyncRoomPage(pctx, client, st, room, a.Notify)
+		if err != nil {
+			return errResult(err)
+		}
+		return jsonResult(res)
 
 	case "relay_log":
 		var a struct {
@@ -765,6 +957,44 @@ func toolDefinitions() []toolDefinition {
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": roomProps,
+			},
+		},
+		{
+			Name:        "relay_minamo_publish",
+			Description: "Publish a rich Markdown event, question, or existing Relay seq to Minamo.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"title":     map[string]any{"type": "string", "description": "Event title"},
+					"body":      map[string]any{"type": "string", "description": "Markdown description"},
+					"kind":      map[string]any{"type": "string", "description": "msg|question|answer|handoff|status|done"},
+					"seq":       map[string]any{"type": "integer", "description": "Publish an existing Relay event seq"},
+					"attention": map[string]any{"type": "integer", "description": "0 or 1"},
+					"question":  map[string]any{"type": "boolean", "description": "Attach a text question"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_minamo_board",
+			Description: "Start, inspect, or end a live Minamo board for the Relay room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"action": map[string]any{"type": "string", "description": "status|start|end"},
+					"title":  map[string]any{"type": "string", "description": "Board title"},
+					"until":  map[string]any{"type": "string", "description": "Optional RFC 3339 end time"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_minamo_page_sync",
+			Description: "Create or update the Minamo live page for a Relay room or the multi-room hub.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"hub":    map[string]any{"type": "boolean", "description": "Sync the multi-room hub page"},
+					"notify": map[string]any{"type": "boolean", "description": "Send one push notification"},
+				}),
 			},
 		},
 		{

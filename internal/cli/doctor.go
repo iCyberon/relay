@@ -13,10 +13,10 @@ import (
 
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
 	"github.com/icyberon/relay/internal/store"
-	"github.com/icyberon/relay/internal/tui"
 	"github.com/icyberon/relay/internal/updater"
 )
 
@@ -34,11 +34,15 @@ type doctorReport struct {
 	HarnessesFound  int    `json:"harnesses_detected"`
 	SkillsInstalled int    `json:"skills_installed"`
 	SkillsOutdated  int    `json:"skills_outdated"`
-	KittyGraphics   bool   `json:"kitty_graphics"`
 	RexDetected     bool   `json:"rex_detected,omitempty"`
 	RexBlock        string `json:"rex_block,omitempty"`
 	RexVersion      string `json:"rex_version,omitempty"`
 	RexResumeReady  bool   `json:"rex_resume_ready,omitempty"`
+	MinamoEnabled   bool   `json:"minamo_enabled,omitempty"`
+	MinamoMode      string `json:"minamo_mode,omitempty"`
+	MinamoAPIURL    string `json:"minamo_api_url,omitempty"`
+	MinamoKeySource string `json:"minamo_key_source,omitempty"`
+	MinamoKeyKind   string `json:"minamo_key_kind,omitempty"`
 	LatestVersion   string `json:"latest_version,omitempty"`
 	UpdateAvailable bool   `json:"update_available,omitempty"`
 	UpdateError     string `json:"update_error,omitempty"`
@@ -62,10 +66,9 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	rep := doctorReport{
-		Version:       buildinfo.Version,
-		BinaryPath:    exe,
-		StoreDir:      st.BaseDir,
-		KittyGraphics: tui.DetectKittyGraphics("auto"),
+		Version:    buildinfo.Version,
+		BinaryPath: exe,
+		StoreDir:   st.BaseDir,
 	}
 
 	rexEnv := rex.Detect()
@@ -100,6 +103,13 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	cfg := st.LoadConfig()
 	rep.AutoClean = cfg.AutoClean
 	rep.CleanOlderThan = cfg.CleanOlderThan
+	rep.MinamoEnabled = cfg.Minamo.Enabled || os.Getenv("RELAY_MINAMO") == "1"
+	rep.MinamoMode = minamo.NormalizeMode(cfg.Minamo.Mode)
+	if rk, err := minamo.ResolveKey(cfg.Minamo); err == nil {
+		rep.MinamoAPIURL = rk.APIURL
+		rep.MinamoKeySource = rk.Source
+		rep.MinamoKeyKind = rk.Kind
+	}
 	olderThan, err := store.ParseDurationDays(cfg.CleanOlderThan)
 	if err != nil {
 		olderThan = 7 * 24 * time.Hour
@@ -156,7 +166,6 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  rooms:      %d total, %d active, %d stale (>%s)\n", rep.TotalRooms, rep.ActiveRooms, rep.StaleRooms, rep.CleanOlderThan)
 	fmt.Fprintf(stdout, "  auto-clean: %v (run 'relay clean --auto-clean on' to enable)\n", rep.AutoClean)
 	fmt.Fprintf(stdout, "  harnesses:  %d detected, %d skills installed, %d outdated\n", rep.HarnessesFound, rep.SkillsInstalled, rep.SkillsOutdated)
-	fmt.Fprintf(stdout, "  kitty gfx:  %v\n", rep.KittyGraphics)
 	if rep.RexDetected {
 		parts := []string{"detected"}
 		if rep.RexVersion != "" {
@@ -169,6 +178,15 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  rex:        %s\n", strings.Join(parts, ", "))
 	} else {
 		fmt.Fprintf(stdout, "  rex:        not detected\n")
+	}
+	if rep.MinamoEnabled || rep.MinamoKeySource != "none" {
+		mKey := rep.MinamoKeySource
+		if rep.MinamoKeyKind != "" {
+			mKey += "/" + rep.MinamoKeyKind
+		}
+		fmt.Fprintf(stdout, "  minamo:     enabled=%v mode=%s key=%s (%s)\n", rep.MinamoEnabled, rep.MinamoMode, mKey, rep.MinamoAPIURL)
+	} else {
+		fmt.Fprintf(stdout, "  minamo:     not configured\n")
 	}
 	if rep.SkillsOutdated > 0 {
 		fmt.Fprintf(stdout, "  hint:       run 'relay skills update' to refresh %d outdated skill(s)\n", rep.SkillsOutdated)

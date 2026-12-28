@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay</title>
+<style>
+.rl-stats { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0 0; }
+.rl-stat { flex: 1 1 6.5rem; padding: 0.5rem 0.625rem; border-radius: 0.5rem; background: var(--mn-fill); min-width: 0; }
+.rl-stat b { display: block; font-size: 1.125rem; line-height: 1.25; color: var(--mn-text); }
+.rl-stat span { display: block; font-size: 0.75rem; color: var(--mn-secondary); }
+.rl-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.rl-row-detail { margin-top: 0.25rem; font-size: 0.8125rem; color: var(--mn-text-2); overflow-wrap: anywhere; }
+.rl-pin { display: flex; flex-direction: column; gap: 0.125rem; padding: 0.375rem 0; border-top: 1px solid var(--mn-line); }
+.rl-pin:first-child { border-top: 0; }
+.rl-pin b { font-size: 0.875rem; color: var(--mn-text); }
+.rl-pin code { font-size: 0.8125rem; color: var(--mn-text-2); overflow-wrap: anywhere; }
+.rl-fold { border-top: 1px solid var(--mn-line); }
+.rl-fold:first-of-type { border-top: 0; }
+.rl-fold > summary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.25rem 0.5rem; min-height: 2.5rem; padding: 0.5rem 0; cursor: pointer; list-style: none; }
+.rl-fold > summary::-webkit-details-marker { display: none; }
+.rl-fold > .rl-body { padding: 0 0 0.625rem; font-size: 0.875rem; color: var(--mn-text-2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.rl-meta { font-size: 0.75rem; color: var(--mn-secondary); }
+.rl-empty { margin: 0.25rem 0; font-size: 0.875rem; color: var(--mn-secondary); }
+@media (prefers-reduced-motion: no-preference) {
+  .rl-fold > .rl-body { transition: opacity 150ms ease; }
+}
+</style>
+</head>
+<body>
+<main class="mn-page">
+  <section class="mn-card" id="status-card">
+    <p class="mn-kick"><span id="status-kicker">Relay</span><span id="status-health"></span></p>
+    <h1 class="mn-title" id="status-headline">Loading Relay state…</h1>
+    <p class="mn-lede" id="status-summary">Waiting for the latest room snapshot.</p>
+    <div class="rl-stats" id="status-metrics"></div>
+  </section>
+  <div id="sections"></div>
+</main>
+<script>
+const statusKicker = document.getElementById('status-kicker');
+const statusHealth = document.getElementById('status-health');
+const statusHeadline = document.getElementById('status-headline');
+const statusSummary = document.getElementById('status-summary');
+const statusMetrics = document.getElementById('status-metrics');
+const sectionsEl = document.getElementById('sections');
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const own = (t, k) => (Object.hasOwn(t, k) ? t[k] : undefined);
+const ordered = (items) =>
+  Object.entries(isObj(items) ? items : {})
+    .filter(([, v]) => isObj(v))
+    .map(([id, v]) => ({ ...v, id }))
+    .sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || (a.id < b.id ? -1 : 1));
+const mark = (anchor) => (typeof minamo !== 'undefined' && minamo.isChanged && minamo.isChanged(anchor) ? ' mn-changed' : '');
+
+const HEALTH = { on: ['done', 'On track'], risk: ['risk', 'At risk'], off: ['blocked', 'Blocked'] };
+const TONE = { done: 'done', now: 'now', blocked: 'blocked', todo: 'todo' };
+const WORD = { done: 'Done', now: 'Now', blocked: 'Blocked', todo: 'To do' };
+const chip = (state) => {
+  const t = own(TONE, state) || 'todo';
+  const w = own(WORD, state) || 'To do';
+  return `<span class="mn-chip mn-chip--${t}">${esc(w)}</span>`;
+};
+
+const relTime = (iso) => {
+  if (!iso) return '—';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 45) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+};
+
+const fullTime = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+};
+
+const openSet = new Map();
+sectionsEl.addEventListener('toggle', (e) => {
+  const k = e.target && e.target.dataset && e.target.dataset.fold;
+  if (k) openSet.set(k, e.target.open);
+}, true);
+const isOpen = (k) => (openSet.get(k) ? ' open' : '');
+
+function renderStatus(status) {
+  const [hTone, hLabel] = own(HEALTH, status.health) || ['now', 'Active'];
+  statusKicker.textContent = status.kicker || 'Relay';
+  statusHealth.innerHTML = `<span class="mn-chip mn-chip--${hTone}">${esc(hLabel)}</span>`;
+  statusHeadline.textContent = status.headline || 'Relay';
+  statusSummary.textContent = status.summary || '';
+  statusMetrics.innerHTML = ordered(status.metrics).map((m) =>
+    `<div class="rl-stat" data-minamo-id="status/metrics/${esc(m.id)}"><b>${esc(m.value)}${m.unit ? ` ${esc(m.unit)}` : ''}</b><span>${esc(m.label)}</span></div>`
+  ).join('');
+}
+
+function renderTaskCard(title, sectionName, items, emptyText) {
+  const list = ordered(items);
+  if (!list.length) {
+    return `<section class="mn-card"><h2 class="mn-h2">${esc(title)}</h2><p class="rl-empty">${esc(emptyText)}</p></section>`;
+  }
+  const rows = list.map((it) => {
+    const anchor = `${sectionName}/items/${it.id}`;
+    const subParts = [it.owner, it.note].filter(Boolean);
+    return `<tr class="${mark(anchor).trim()}" data-minamo-id="${esc(anchor)}">
+      <td><b>${esc(it.title)}</b>${subParts.length ? `<div class="rl-row-detail">${esc(subParts.join(' · '))}</div>` : ''}<span class="mn-new">Changed</span></td>
+      <td class="mn-fit">${chip(it.state)}</td>
+    </tr>`;
+  }).join('');
+  return `<section class="mn-card">
+    <h2 class="mn-h2">${esc(title)} · ${list.length}</h2>
+    <div class="rl-scroll"><table class="mn-table"><thead><tr><th>Item</th><th>State</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </section>`;
+}
+
+function renderPins(pins) {
+  const list = ordered(pins.items);
+  if (!list.length) return '';
+  const body = list.map((p) => {
+    const anchor = `pins/items/${p.id}`;
+    return `<div class="rl-pin${mark(anchor)}" data-minamo-id="${esc(anchor)}"><b>${esc(p.key || p.id)}</b><code>${esc(p.value)}</code><span class="rl-meta">${esc(p.author || 'human')} · ${esc(relTime(p.updatedAt))}</span></div>`;
+  }).join('');
+  return `<section class="mn-card"><h2 class="mn-h2">Pinned context · ${list.length}</h2>${body}</section>`;
+}
+
+function renderTimeline(timeline) {
+  const list = ordered(timeline.items);
+  if (!list.length) {
+    return `<section class="mn-card"><h2 class="mn-h2">Recent activity</h2><p class="rl-empty">No events recorded yet.</p></section>`;
+  }
+  const renderItem = (ev) => {
+    const anchor = `timeline/items/${ev.id}`;
+    const key = `tl-${ev.id}`;
+    return `<details class="rl-fold${mark(anchor)}" data-minamo-id="${esc(anchor)}" data-fold="${esc(key)}"${isOpen(key)}>
+      <summary><span><b>${esc(ev.title)}</b><span class="rl-meta"> · ${esc(ev.by || 'agent')}</span></span><span class="rl-meta">${esc(relTime(ev.at))}</span></summary>
+      <div class="rl-body">${esc(ev.detail || ev.title)}<div class="rl-meta">${esc(fullTime(ev.at))}</div></div>
+    </details>`;
+  };
+  const head = list.slice(0, 8).map(renderItem).join('');
+  const rest = list.slice(8);
+  const more = rest.length
+    ? `<details class="mn-more" data-fold="tl-more"${isOpen('tl-more')}><summary>Earlier · ${rest.length}</summary>${rest.map(renderItem).join('')}</details>`
+    : '';
+  return `<section class="mn-card"><h2 class="mn-h2">Recent activity</h2>${head}${more}</section>`;
+}
+
+function render() {
+  const d = (typeof minamo !== 'undefined' && minamo.data) || {};
+  renderStatus(isObj(d.status) ? d.status : {});
+  const parts = [];
+  if (isObj(d.rooms)) {
+    parts.push(renderTaskCard('Rooms', 'rooms', d.rooms.items, 'No rooms found.'));
+  }
+  if (isObj(d.peers)) {
+    parts.push(renderTaskCard('Active peers', 'peers', d.peers.items, 'No active peers right now.'));
+  }
+  if (isObj(d.claims)) {
+    parts.push(renderTaskCard('File claims', 'claims', d.claims.items, 'No active file claims.'));
+  }
+  if (isObj(d.pins)) {
+    const pinsHTML = renderPins(d.pins);
+    if (pinsHTML) parts.push(pinsHTML);
+  }
+  if (isObj(d.timeline)) {
+    parts.push(renderTimeline(d.timeline));
+  }
+  sectionsEl.innerHTML = parts.join('');
+}
+
+render();
+if (typeof minamo !== 'undefined' && typeof minamo.on === 'function') {
+  minamo.on('change', render);
+}
+</script>
+</body>
+</html>

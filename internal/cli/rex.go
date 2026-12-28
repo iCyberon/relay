@@ -96,7 +96,7 @@ func cmdRexStatus(args []string, stdout, stderr io.Writer) int {
 func cmdRexOpen(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("rex open", stderr)
 	var cf commonFlags
-	var splitDir, label, graphicsMode, logStyle, notifyMode string
+	var splitDir, label, logStyle, notifyMode string
 	var ratio int
 	var dashboard, focus bool
 	addCommonFlags(fs, &cf)
@@ -104,7 +104,6 @@ func cmdRexOpen(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&ratio, "ratio", 35, "split ratio percentage (1-99)")
 	fs.StringVar(&label, "label", "Relay", "tab or pane label")
 	fs.BoolVar(&dashboard, "dashboard", false, "open in multi-room dashboard view")
-	fs.StringVar(&graphicsMode, "graphics", "", "graphics mode: auto|kitty|off")
 	fs.StringVar(&logStyle, "style", "", "signal log style: split|grouped")
 	fs.StringVar(&notifyMode, "notify", "", "attention alerts: auto|bell|osc9|desktop|off")
 	fs.BoolVar(&focus, "focus", false, "focus the new pane or tab")
@@ -130,9 +129,6 @@ func cmdRexOpen(args []string, stdout, stderr io.Writer) int {
 	}
 	if dashboard {
 		argv = append(argv, "--dashboard")
-	}
-	if graphicsMode != "" {
-		argv = append(argv, "--graphics", graphicsMode)
 	}
 	if logStyle != "" {
 		argv = append(argv, "--style", logStyle)

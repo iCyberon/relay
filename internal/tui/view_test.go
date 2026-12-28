@@ -30,7 +30,6 @@ func TestSidebarPinnedAndHeightsClampedOnScroll(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-test", Name: "test"},
-		GraphicsMode: "off",
 	})
 	m.width = 120
 	m.height = 36
@@ -139,7 +138,6 @@ func TestLongRoomSelectionBothLogStyles(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-long", Name: "long"},
-		GraphicsMode: "off",
 	})
 	for i := 1; i <= 150; i++ {
 		ev := store.Event{
@@ -215,7 +213,6 @@ func TestPeerFilteringKeysAndMouse(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-pf", Name: "pf"},
-		GraphicsMode: "off",
 	})
 	m.width = 120
 	m.height = 32
@@ -255,7 +252,6 @@ func TestRoomPickerFuzzyAndSwitch(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-0", Name: "alpha"},
-		GraphicsMode: "off",
 	})
 	m.width = 120
 	m.height = 32
@@ -307,7 +303,6 @@ func TestDashboardViewAndQuickJump(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-a", Name: "alpha"},
-		GraphicsMode: "off",
 	})
 	m.rooms = []store.RoomSummary{
 		{
@@ -367,7 +362,6 @@ func TestInspectorDrawerAndArrowNavigation(t *testing.T) {
 	m := New(Config{
 		Store:        store.New(t.TempDir()),
 		InitialRoom:  store.RoomMeta{ID: "room-insp", Name: "insp"},
-		GraphicsMode: "off",
 	})
 
 	longLines := make([]string, 0, 24)

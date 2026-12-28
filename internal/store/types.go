@@ -125,11 +125,20 @@ type Pin struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type MinamoConfig struct {
+	Enabled  bool   `json:"enabled,omitempty"`
+	APIURL   string `json:"api_url,omitempty"`
+	StreamID string `json:"stream_id,omitempty"`
+	Key      string `json:"key,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+}
+
 type StoreConfig struct {
-	AutoClean       bool      `json:"auto_clean"`
-	CleanOlderThan  string    `json:"clean_older_than"`
-	LastCleanPrompt time.Time `json:"last_clean_prompt,omitempty"`
-	LastAutoClean   time.Time `json:"last_auto_clean,omitempty"`
+	AutoClean       bool         `json:"auto_clean"`
+	CleanOlderThan  string       `json:"clean_older_than"`
+	LastCleanPrompt time.Time    `json:"last_clean_prompt,omitempty"`
+	LastAutoClean   time.Time    `json:"last_auto_clean,omitempty"`
+	Minamo          MinamoConfig `json:"minamo,omitempty"`
 }
 
 type CleanOptions struct {

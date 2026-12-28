@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -187,5 +190,46 @@ func TestRexEnvAndJoinBlock(t *testing.T) {
 	code, out, errOut = run("rex", "status", "--json")
 	if code != ExitOK || !strings.Contains(out, `"in_rex": true`) || !strings.Contains(out, `"block_id": "block:test-123456"`) {
 		t.Fatalf("rex status failed (%d): %s %s", code, out, errOut)
+	}
+}
+
+func TestMinamoConfigStatusAndAutoPublish(t *testing.T) {
+	t.Setenv("RELAY_MINAMO_NO_KEYCHAIN", "1")
+	t.Setenv("MINAMO_KEY", "mn_live_test_key")
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/events" {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event":{"id":"evt_1","streamId":"s_1"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	storeDir := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, errOut := run("minamo", "config", "--store", storeDir, "--enable", "--mode", "high-signal", "--api-url", srv.URL, "--json")
+	if code != ExitOK || !strings.Contains(out, `"enabled": true`) || strings.Contains(out, "mn_live_test_key") {
+		t.Fatalf("minamo config failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("minamo", "status", "--store", storeDir, "--json")
+	if code != ExitOK || !strings.Contains(out, `"key_source": "env"`) || strings.Contains(out, "mn_live_test_key") {
+		t.Fatalf("minamo status failed (%d): %s %s", code, out, errOut)
+	}
+	code, _, errOut = run("send", "@all", "fyi note", "--store", storeDir, "--room", "mtest", "--from", "claude", "--kind", "msg")
+	if code != ExitOK || hits.Load() != 0 {
+		t.Fatalf("normal msg should not auto-publish in high-signal: code=%d hits=%d err=%s", code, hits.Load(), errOut)
+	}
+	code, _, errOut = run("send", "codex", "ready for review", "--store", storeDir, "--room", "mtest", "--from", "claude", "--kind", "handoff")
+	if code != ExitOK || hits.Load() != 1 {
+		t.Fatalf("handoff should auto-publish once: code=%d hits=%d err=%s", code, hits.Load(), errOut)
 	}
 }

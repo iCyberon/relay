@@ -21,12 +21,10 @@ import (
 const (
 	viewRoom      = 0
 	viewDashboard = 1
+	viewSettings  = 2
 
 	logStyleSplit   = 0
 	logStyleGrouped = 1
-
-	kittyBannerBaseID = 10
-	kittyChartBaseID  = 20
 )
 
 type tickMsg time.Time
@@ -50,42 +48,12 @@ type rexFocusDoneMsg struct {
 	err    error
 }
 
-type kittySlot struct {
-	baseID          int
-	activeID        int
-	pendingDeleteID int
-	pendingUpload   string
-	lastKey         string
-	lastEmit        time.Time
-}
-
-func (k *kittySlot) nextID() int {
-	if k.activeID == k.baseID {
-		return k.baseID + 1
-	}
-	return k.baseID
-}
-
-func (k *kittySlot) drainEscapes() string {
-	var b strings.Builder
-	if k.pendingDeleteID > 0 {
-		b.WriteString(KittyDeleteImage(k.pendingDeleteID))
-		k.pendingDeleteID = 0
-	}
-	if k.pendingUpload != "" {
-		b.WriteString(k.pendingUpload)
-		k.pendingUpload = ""
-	}
-	return b.String()
-}
-
 type Config struct {
 	Store          *store.Store
 	StoreDir       string
 	InitialRoom    store.RoomMeta
 	DemoMode       bool
 	HasTarget      bool
-	GraphicsMode   string
 	LogStyle       string
 	StartDashboard bool
 	NotifyMode     string
@@ -98,6 +66,7 @@ type Model struct {
 	hasTarget bool
 
 	viewMode      int
+	prevViewMode  int
 	logStyle      int
 	selectedPeers map[string]bool
 
@@ -128,7 +97,6 @@ type Model struct {
 	searchQuery string
 
 	storeDir        string
-	graphicsMode    string
 	notifyMode      string
 	lastNotifyAt    time.Time
 	pendingAlertSeq string
@@ -147,14 +115,15 @@ type Model struct {
 
 	dashSelected int
 
+	settingsIdx     int
+	settingsEditing bool
+	settingsInput   textinput.Model
+	settings        settingsSnapshot
+
 	composing bool
 	input     textinput.Model
 	statusMsg string
 	statusErr bool
-
-	kittyEnabled bool
-	bannerSlot   kittySlot
-	chartSlot    kittySlot
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -180,6 +149,11 @@ func New(cfg Config) Model {
 	si.CharLimit = 120
 	si.Width = 48
 	si.Prompt = " / "
+
+	seti := textinput.New()
+	seti.CharLimit = 512
+	seti.Width = 48
+	seti.Prompt = " ▸ "
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -217,13 +191,10 @@ func New(cfg Config) Model {
 		input:          ti,
 		pickerInput:    pi,
 		searchInput:    si,
-		graphicsMode:   cfg.GraphicsMode,
+		settingsInput:  seti,
 		notifyMode:     nm,
 		rexEnabled:     rexOn,
 		rexResumeToken: os.Getenv("OSC7577_TOKEN"),
-		kittyEnabled:   DetectKittyGraphics(cfg.GraphicsMode),
-		bannerSlot:     kittySlot{baseID: kittyBannerBaseID},
-		chartSlot:      kittySlot{baseID: kittyChartBaseID},
 		ctx:            ctx,
 		cancel:         cancel,
 	}
@@ -341,69 +312,6 @@ func (m Model) sendMessageCmd(raw string) tea.Cmd {
 	}
 }
 
-func (m *Model) syncKittyBanner() {
-	if !m.kittyEnabled {
-		return
-	}
-	cols := m.width
-	if cols <= 0 {
-		cols = 110
-	}
-	rows := 3
-	now := time.Now()
-	key := fmt.Sprintf("%dx%d:%s:%d:%d", cols, rows, m.activeRoom.ID, m.lastSeenSeq, len(m.pulses))
-	if m.bannerSlot.activeID > 0 && key == m.bannerSlot.lastKey && now.Sub(m.bannerSlot.lastEmit) < 450*time.Millisecond {
-		return
-	}
-	if m.bannerSlot.activeID > 0 && now.Sub(m.bannerSlot.lastEmit) < 450*time.Millisecond && strings.HasPrefix(key, fmt.Sprintf("%dx%d:%s:", cols, rows, m.activeRoom.ID)) {
-		return
-	}
-	pngBytes, err := RenderKittyBannerPNG(cols, rows, m.phase, m.pulses)
-	if err != nil {
-		return
-	}
-	oldID := m.bannerSlot.activeID
-	newID := m.bannerSlot.nextID()
-	m.bannerSlot.pendingUpload = KittyUploadVirtualPNG(pngBytes, newID, cols, rows)
-	if oldID > 0 {
-		m.bannerSlot.pendingDeleteID = oldID
-	}
-	m.bannerSlot.activeID = newID
-	m.bannerSlot.lastKey = key
-	m.bannerSlot.lastEmit = now
-}
-
-func (m *Model) syncKittyChart(cols, rows int, buckets []float64) {
-	if !m.kittyEnabled || cols < 8 || rows < 2 {
-		return
-	}
-	now := time.Now()
-	var sum float64
-	for _, b := range buckets {
-		sum += b
-	}
-	key := fmt.Sprintf("%dx%d:%.2f:%d", cols, rows, sum, len(m.rooms))
-	if m.chartSlot.activeID > 0 && key == m.chartSlot.lastKey {
-		return
-	}
-	if m.chartSlot.activeID > 0 && now.Sub(m.chartSlot.lastEmit) < 450*time.Millisecond {
-		return
-	}
-	pngBytes, err := RenderKittyActivityChartPNG(cols, rows, buckets)
-	if err != nil {
-		return
-	}
-	oldID := m.chartSlot.activeID
-	newID := m.chartSlot.nextID()
-	m.chartSlot.pendingUpload = KittyUploadVirtualPNG(pngBytes, newID, cols, rows)
-	if oldID > 0 {
-		m.chartSlot.pendingDeleteID = oldID
-	}
-	m.chartSlot.activeID = newID
-	m.chartSlot.lastKey = key
-	m.chartSlot.lastEmit = now
-}
-
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -413,9 +321,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.Width = msg.Width - 18
 		}
 		m.pickerInput.Width = max(20, min(60, msg.Width-18))
-		m.bannerSlot.lastKey = ""
-		m.chartSlot.lastKey = ""
-		m.syncKittyBanner()
 		return m, nil
 
 	case tickMsg:
@@ -430,9 +335,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pulses = next
 		if len(m.activityHist) > 0 {
 			m.activityHist[len(m.activityHist)-1] *= 0.965
-		}
-		if m.kittyEnabled && len(m.pulses) > 0 {
-			m.syncKittyBanner()
 		}
 		return m, animTickCmd()
 
@@ -451,6 +353,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = fmt.Sprintf("focused Rex pane for %s", msg.peerID)
 			m.statusErr = false
 		}
+		return m, nil
+
+	case settingsActionDoneMsg:
+		if msg.err != nil {
+			if msg.status != "" {
+				m.statusMsg = msg.status
+			} else {
+				m.statusMsg = msg.err.Error()
+			}
+			m.statusErr = true
+		} else {
+			m.statusMsg = msg.status
+			m.statusErr = false
+		}
+		m.loadSettingsSnapshot()
 		return m, nil
 
 	case cleanupAdviceMsg:
@@ -524,12 +441,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dashSelected >= len(m.rooms) {
 			m.dashSelected = max(0, len(m.rooms)-1)
 		}
-		m.syncKittyBanner()
-		if m.viewMode == viewDashboard {
-			buckets, _, _ := m.globalActivityBuckets(36)
-			chartW := max(20, m.width-6)
-			m.syncKittyChart(chartW, 4, buckets)
-		}
 		m.syncRexStatus()
 		m.syncRexResume()
 		if m.pendingAlertSeq != "" {
@@ -562,6 +473,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.pickerIdx > 0 {
 					m.pickerIdx--
 				}
+			} else if m.viewMode == viewSettings {
+				if m.settingsIdx > 0 {
+					m.settingsIdx--
+				}
 			} else if m.viewMode == viewDashboard {
 				if m.dashSelected > 0 {
 					m.dashSelected--
@@ -574,6 +489,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				matches := m.filteredRooms()
 				if m.pickerIdx < len(matches)-1 {
 					m.pickerIdx++
+				}
+			} else if m.viewMode == viewSettings {
+				if m.settingsIdx < len(settingItems)-1 {
+					m.settingsIdx++
 				}
 			} else if m.viewMode == viewDashboard {
 				if m.dashSelected < len(m.rooms)-1 {
@@ -640,6 +559,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		if m.settingsEditing {
+			switch msg.String() {
+			case "esc":
+				m.settingsEditing = false
+				m.settingsInput.Blur()
+				m.settingsInput.SetValue("")
+				m.settingsInput.EchoMode = textinput.EchoNormal
+				return m, nil
+			case "enter":
+				m.commitSettingEdit()
+				return m, nil
+			case "ctrl+c":
+				m.cancel()
+				return m, tea.Quit
+			}
+			var cmd tea.Cmd
+			m.settingsInput, cmd = m.settingsInput.Update(msg)
+			return m, cmd
+		}
+
 		if msg.String() == "ctrl+c" {
 			m.cancel()
 			return m, tea.Quit
@@ -702,12 +641,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(m.refreshCmd(), func() tea.Msg { return clearAlertMsg{} })
 			}
 			return m, m.refreshCmd()
+		case "S", ",":
+			if m.viewMode == viewSettings {
+				m.closeSettings()
+			} else {
+				m.openSettings()
+			}
+			if m.pendingAlertSeq != "" {
+				return m, func() tea.Msg { return clearAlertMsg{} }
+			}
+			return m, nil
 		case "d":
 			if m.viewMode == viewDashboard {
 				m.viewMode = viewRoom
 				return m, nil
 			}
 		case "esc":
+			if m.viewMode == viewSettings {
+				m.closeSettings()
+				if m.pendingAlertSeq != "" {
+					return m, func() tea.Msg { return clearAlertMsg{} }
+				}
+				return m, nil
+			}
 			if m.inspecting {
 				m.inspecting = false
 				m.inspectScroll = 0
@@ -757,9 +713,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				Color:     ColPhosphor,
 			})
 			m.bumpActivity(store.Event{Type: store.EventTypeMsg})
-			m.syncKittyBanner()
 		}
 
+		if m.viewMode == viewSettings {
+			return m.updateSettingsKeys(msg)
+		}
 		if m.viewMode == viewDashboard {
 			return m.updateDashboardKeys(msg)
 		}
@@ -1081,9 +1039,6 @@ func (m *Model) toggleDashboard() {
 	}
 	m.viewMode = viewDashboard
 	m.inspecting = false
-	m.chartSlot.lastKey = ""
-	buckets, _, _ := m.globalActivityBuckets(36)
-	m.syncKittyChart(max(20, m.width-6), 4, buckets)
 }
 
 func (m *Model) togglePeerFilter(peerID string) {
@@ -1110,7 +1065,6 @@ func (m *Model) togglePeerFilter(peerID string) {
 		Intensity: 0.75,
 		Color:     harnessRGB(h),
 	})
-	m.syncKittyBanner()
 }
 
 func (m *Model) ensureValidSelection() {
@@ -1222,9 +1176,6 @@ func (m *Model) syncRexResume() {
 	if m.logStyle == logStyleGrouped {
 		argv = append(argv, "--style", "grouped")
 	}
-	if m.graphicsMode != "" && m.graphicsMode != "auto" {
-		argv = append(argv, "--graphics", m.graphicsMode)
-	}
 	if m.notifyMode != "" && m.notifyMode != "auto" {
 		argv = append(argv, "--notify", m.notifyMode)
 	}
@@ -1294,8 +1245,6 @@ func (m *Model) switchRoom(room store.RoomMeta) {
 		Intensity: 0.9,
 		Color:     ColAmber,
 	})
-	m.bannerSlot.lastKey = ""
-	m.syncKittyBanner()
 	m.syncRexStatus()
 	m.syncRexResume()
 }
@@ -1558,9 +1507,6 @@ func Run(cfg Config) error {
 	m := New(cfg)
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
-	if m.kittyEnabled {
-		_, _ = os.Stdout.WriteString(KittyDeleteAll())
-	}
 	if m.rexEnabled {
 		_, _ = os.Stdout.WriteString(rex.ClearOSC7501(""))
 	}
