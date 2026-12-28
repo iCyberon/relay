@@ -128,7 +128,17 @@ relay minamo bridge --dir .           # Sync events & deliver Minamo question an
 
 MCP tools: `relay_minamo_publish`, `relay_minamo_board`, `relay_minamo_page_sync`.
 
-## 10. Updates
+## 10. Shared Memory Bridge
+
+Relay bridges existing memories (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, Claude auto-memory, Obsidian folders, custom CLI hooks) and a default repo-external Markdown store:
+
+- If `relay join` returns `memory_needs_setup: true`, ask the user once and run `relay mem init`.
+- On `relay claim <path>` or before editing an unfamiliar area, check `relay mem recall --path <file>`.
+- Promote durable cross-agent decisions with `relay mem save` or `relay mem supersede` (emits `memory.updated` into the room). Never overwrite existing folder notes without explicit user confirmation (`--force`).
+
+MCP tools: `relay_mem_init`, `relay_mem_status`, `relay_mem_recall`, `relay_mem_save`, `relay_mem_supersede`.
+
+## 11. Updates
 
 - Check/update the `relay` CLI binary (and auto-refresh installed skills): `relay update`
 - Check skill status across all 25 harnesses: `relay skills status`

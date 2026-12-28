@@ -13,6 +13,7 @@ import (
 
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
@@ -42,8 +43,12 @@ type doctorReport struct {
 	MinamoMode      string `json:"minamo_mode,omitempty"`
 	MinamoAPIURL    string `json:"minamo_api_url,omitempty"`
 	MinamoKeySource string `json:"minamo_key_source,omitempty"`
-	MinamoKeyKind   string `json:"minamo_key_kind,omitempty"`
-	LatestVersion   string `json:"latest_version,omitempty"`
+	MinamoKeyKind     string `json:"minamo_key_kind,omitempty"`
+	MemoryOnboarded   bool   `json:"memory_onboarded"`
+	MemoryMode        string `json:"memory_mode,omitempty"`
+	MemoryWriteTarget string `json:"memory_write_target,omitempty"`
+	MemorySources     int    `json:"memory_sources"`
+	LatestVersion     string `json:"latest_version,omitempty"`
 	UpdateAvailable bool   `json:"update_available,omitempty"`
 	UpdateError     string `json:"update_error,omitempty"`
 }
@@ -109,6 +114,12 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		rep.MinamoAPIURL = rk.APIURL
 		rep.MinamoKeySource = rk.Source
 		rep.MinamoKeyKind = rk.Kind
+	}
+	rep.MemoryOnboarded = cfg.Memory.Onboarded
+	rep.MemoryMode = memory.NormalizeMode(cfg.Memory.Mode)
+	rep.MemoryWriteTarget = memory.NormalizeWriteTarget(cfg.Memory.WriteTarget)
+	if room, err := store.ResolveRoom("", "."); err == nil {
+		rep.MemorySources = len(memory.Open(st, room, "").Sources())
 	}
 	olderThan, err := store.ParseDurationDays(cfg.CleanOlderThan)
 	if err != nil {
@@ -188,6 +199,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "  minamo:     not configured\n")
 	}
+	fmt.Fprintf(stdout, "  memory:     mode=%s write=%s onboarded=%v sources=%d\n", rep.MemoryMode, rep.MemoryWriteTarget, rep.MemoryOnboarded, rep.MemorySources)
 	if rep.SkillsOutdated > 0 {
 		fmt.Fprintf(stdout, "  hint:       run 'relay skills update' to refresh %d outdated skill(s)\n", rep.SkillsOutdated)
 	}

@@ -1145,3 +1145,51 @@ func writeJSONAtomic(path string, val any) error {
 	}
 	return nil
 }
+
+func (s *Store) EmitMemoryEvent(room RoomMeta, from, harnessName, action, noteID, title, target string) (Event, error) {
+	from = sanitizePeerID(from)
+	if from == "" {
+		from = "human"
+	}
+	if harnessName == "" && from == "human" {
+		harnessName = "human"
+	}
+	var out Event
+	roomPath := s.RoomPath(room.ID)
+	err := withRoomLock(roomPath, func() error {
+		if _, err := s.ensureMetaLocked(roomPath, room); err != nil {
+			return err
+		}
+		st := s.readStateLocked(roomPath)
+		peers := s.readPeersLocked(roomPath)
+		now := time.Now().UTC()
+		if p, ok := peers[from]; ok {
+			if harnessName == "" {
+				harnessName = p.Harness
+			}
+			p.LastSeen = now
+			peers[from] = p
+			_ = s.writePeersLocked(roomPath, peers)
+		}
+		ev, err := s.appendEventLocked(roomPath, &st, Event{
+			Timestamp:   now,
+			Type:        EventTypeMemoryUpdated,
+			From:        from,
+			FromHarness: harnessName,
+			To:          "@all",
+			NoReply:     true,
+			Body:        fmt.Sprintf("%s %s (%s): %s", from, action, noteID, title),
+			Meta: map[string]string{
+				"action":  action,
+				"note_id": noteID,
+				"target":  target,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		out = ev
+		return nil
+	})
+	return out, err
+}

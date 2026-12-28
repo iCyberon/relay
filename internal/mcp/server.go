@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/store"
 )
@@ -187,7 +188,30 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
-		return jsonResult(res)
+		out := map[string]any{
+			"peer":   res.Peer,
+			"room":   res.Room,
+			"peers":  res.Peers,
+			"cursor": res.Cursor,
+		}
+		if len(res.Claims) > 0 {
+			out["claims"] = res.Claims
+		}
+		if len(res.Pins) > 0 {
+			out["pins"] = res.Pins
+		}
+		mCfg := st.LoadConfig().Memory
+		if !mCfg.Onboarded {
+			out["memory_needs_setup"] = true
+			out["memory_detected_count"] = len(memory.DetectExisting(room.Dir, ""))
+		} else if br := memory.Open(st, room, ""); br.Enabled() {
+			mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if digest, _, dErr := br.Digest(mctx); dErr == nil && digest != "" {
+				out["memory_digest"] = digest
+			}
+			cancel()
+		}
+		return jsonResult(out)
 
 	case "relay_leave":
 		var a struct {
@@ -421,7 +445,15 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		if err != nil {
 			return errResult(err)
 		}
-		return jsonResult(res)
+		out := map[string]any{"claim": res.Claim}
+		if br := memory.Open(st, room, ""); br.Enabled() {
+			mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if hints, hErr := br.Recall(mctx, memory.RecallQuery{Path: res.Claim.Path, Limit: 3}); hErr == nil && len(hints) > 0 {
+				out["memory_hints"] = hints
+			}
+			cancel()
+		}
+		return jsonResult(out)
 
 	case "relay_release":
 		var a struct {
@@ -715,6 +747,183 @@ func callTool(ctx context.Context, st *store.Store, name string, rawArgs json.Ra
 		}
 		return jsonResult(res)
 
+	case "relay_mem_init":
+		var a struct {
+			Room            string `json:"room"`
+			Dir             string `json:"dir"`
+			Mode            string `json:"mode"`
+			WriteTarget     string `json:"write_target"`
+			FolderPath      string `json:"folder_path"`
+			RecallCmd       string `json:"recall_cmd"`
+			SaveCmd         string `json:"save_cmd"`
+			BridgeHarnesses *bool  `json:"bridge_harnesses"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		cfg := st.LoadConfig()
+		cfg.Memory.Onboarded = true
+		cfg.Memory.Mode = memory.NormalizeMode(a.Mode)
+		cfg.Memory.WriteTarget = memory.NormalizeWriteTarget(a.WriteTarget)
+		if a.FolderPath != "" {
+			cfg.Memory.FolderPath = strings.TrimSpace(a.FolderPath)
+		}
+		if a.RecallCmd != "" {
+			cfg.Memory.RecallCmd = strings.TrimSpace(a.RecallCmd)
+		}
+		if a.SaveCmd != "" {
+			cfg.Memory.SaveCmd = strings.TrimSpace(a.SaveCmd)
+		}
+		if a.BridgeHarnesses != nil {
+			cfg.Memory.BridgeHarnesses = *a.BridgeHarnesses
+		} else {
+			cfg.Memory.BridgeHarnesses = true
+		}
+		if err := st.SaveConfig(cfg); err != nil {
+			return errResult(err)
+		}
+		room, _ := store.ResolveRoom(a.Room, a.Dir)
+		br := memory.Open(st, room, "")
+		return jsonResult(map[string]any{"config": cfg.Memory, "sources": br.Sources()})
+
+	case "relay_mem_status":
+		var a struct {
+			Room string `json:"room"`
+			Dir  string `json:"dir"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, _ := store.ResolveRoom(a.Room, a.Dir)
+		cfg := st.LoadConfig().Memory
+		br := memory.Open(st, room, "")
+		return jsonResult(map[string]any{
+			"onboarded":      cfg.Onboarded,
+			"mode":           memory.NormalizeMode(cfg.Mode),
+			"write_target":   memory.NormalizeWriteTarget(cfg.WriteTarget),
+			"sources":        br.Sources(),
+			"detected_local": memory.DetectExisting(room.Dir, ""),
+		})
+
+	case "relay_mem_recall":
+		var a struct {
+			Room              string   `json:"room"`
+			Dir               string   `json:"dir"`
+			Query             string   `json:"query"`
+			Path              string   `json:"path"`
+			Tags              []string `json:"tags"`
+			IncludeSuperseded bool     `json:"include_superseded"`
+			Limit             int      `json:"limit"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, _ := store.ResolveRoom(a.Room, a.Dir)
+		br := memory.Open(st, room, "")
+		mctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		notes, err := br.Recall(mctx, memory.RecallQuery{
+			Query:             a.Query,
+			Path:              a.Path,
+			Tags:              a.Tags,
+			IncludeSuperseded: a.IncludeSuperseded,
+			Limit:             a.Limit,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		if notes == nil {
+			notes = []memory.Note{}
+		}
+		return jsonResult(map[string]any{"notes": notes})
+
+	case "relay_mem_save":
+		var a struct {
+			Room        string   `json:"room"`
+			Dir         string   `json:"dir"`
+			As          string   `json:"as"`
+			ID          string   `json:"id"`
+			Title       string   `json:"title"`
+			Body        string   `json:"body"`
+			Summary     string   `json:"summary"`
+			Scope       string   `json:"scope"`
+			Paths       []string `json:"paths"`
+			Tags        []string `json:"tags"`
+			ExpectedRev int      `json:"expected_rev"`
+			Force       bool     `json:"force"`
+			Append      bool     `json:"append"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		br := memory.Open(st, room, "")
+		mctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		note, err := br.Save(mctx, memory.SaveRequest{
+			ID:          a.ID,
+			Title:       a.Title,
+			Body:        a.Body,
+			Summary:     a.Summary,
+			Scope:       a.Scope,
+			Paths:       a.Paths,
+			Tags:        a.Tags,
+			Author:      a.As,
+			ExpectedRev: a.ExpectedRev,
+			Force:       a.Force,
+			Append:      a.Append,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		_, _ = st.EmitMemoryEvent(room, a.As, "", "saved", note.ID, note.Title, note.Source)
+		return jsonResult(note)
+
+	case "relay_mem_supersede":
+		var a struct {
+			Room        string   `json:"room"`
+			Dir         string   `json:"dir"`
+			As          string   `json:"as"`
+			OldID       string   `json:"old_id"`
+			ID          string   `json:"id"`
+			Title       string   `json:"title"`
+			Body        string   `json:"body"`
+			Summary     string   `json:"summary"`
+			Paths       []string `json:"paths"`
+			Tags        []string `json:"tags"`
+			ExpectedRev int      `json:"expected_rev"`
+			Force       bool     `json:"force"`
+		}
+		if err := decodeArgs(rawArgs, &a); err != nil {
+			return errResult(err)
+		}
+		room, err := store.ResolveRoom(a.Room, a.Dir)
+		if err != nil {
+			return errResult(err)
+		}
+		br := memory.Open(st, room, "")
+		mctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		oldN, newN, err := br.Supersede(mctx, a.OldID, memory.SaveRequest{
+			ID:          a.ID,
+			Title:       a.Title,
+			Body:        a.Body,
+			Summary:     a.Summary,
+			Paths:       a.Paths,
+			Tags:        a.Tags,
+			Author:      a.As,
+			ExpectedRev: a.ExpectedRev,
+			Force:       a.Force,
+		})
+		if err != nil {
+			return errResult(err)
+		}
+		_, _ = st.EmitMemoryEvent(room, a.As, "", "superseded", newN.ID, fmt.Sprintf("%s (replaces %s)", newN.Title, oldN.ID), newN.Source)
+		return jsonResult(map[string]any{"old": oldN, "new": newN})
+
 	case "relay_log":
 		var a struct {
 			Room string `json:"room"`
@@ -995,6 +1204,84 @@ func toolDefinitions() []toolDefinition {
 					"hub":    map[string]any{"type": "boolean", "description": "Sync the multi-room hub page"},
 					"notify": map[string]any{"type": "boolean", "description": "Send one push notification"},
 				}),
+			},
+		},
+		{
+			Name:        "relay_mem_init",
+			Description: "Configure the Relay shared memory bridge (mode, write target, BYO folder, or CLI command adapter).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"mode":             map[string]any{"type": "string", "description": "bridge|relay-md|disabled"},
+					"write_target":     map[string]any{"type": "string", "description": "relay-md|folder|command|none"},
+					"folder_path":      map[string]any{"type": "string", "description": "BYO Markdown/Obsidian folder"},
+					"recall_cmd":       map[string]any{"type": "string", "description": "Custom recall CLI command"},
+					"save_cmd":         map[string]any{"type": "string", "description": "Custom save CLI command"},
+					"bridge_harnesses": map[string]any{"type": "boolean", "description": "Read-only bridge for AGENTS.md/CLAUDE.md/.cursor/rules/Claude auto-memory"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_mem_status",
+			Description: "Show shared memory bridge configuration, active sources, and detected native harness files.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": roomProps,
+			},
+		},
+		{
+			Name:        "relay_mem_recall",
+			Description: "Recall shared memory notes across all bridged sources with path-glob and token ranking.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"query":              map[string]any{"type": "string", "description": "Search text"},
+					"path":               map[string]any{"type": "string", "description": "File path to match against globs"},
+					"tags":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"include_superseded": map[string]any{"type": "boolean"},
+					"limit":              map[string]any{"type": "integer"},
+				}),
+			},
+		},
+		{
+			Name:        "relay_mem_save",
+			Description: "Save or append a note to the configured memory write target and emit memory.updated into the room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":           map[string]any{"type": "string", "description": "Author peer ID"},
+					"id":           map[string]any{"type": "string", "description": "Optional note slug ID"},
+					"title":        map[string]any{"type": "string", "description": "Note title"},
+					"body":         map[string]any{"type": "string", "description": "Markdown note body"},
+					"summary":      map[string]any{"type": "string", "description": "Optional one-line summary"},
+					"scope":        map[string]any{"type": "string", "description": "project|global"},
+					"paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"tags":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"expected_rev": map[string]any{"type": "integer"},
+					"force":        map[string]any{"type": "boolean"},
+					"append":       map[string]any{"type": "boolean"},
+				}),
+				"required": []string{"body"},
+			},
+		},
+		{
+			Name:        "relay_mem_supersede",
+			Description: "Supersede an outdated memory note with a new one and emit memory.updated into the room.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": mergeProps(map[string]any{
+					"as":           map[string]any{"type": "string"},
+					"old_id":       map[string]any{"type": "string"},
+					"id":           map[string]any{"type": "string"},
+					"title":        map[string]any{"type": "string"},
+					"body":         map[string]any{"type": "string"},
+					"summary":      map[string]any{"type": "string"},
+					"paths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"tags":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"expected_rev": map[string]any{"type": "integer"},
+					"force":        map[string]any{"type": "boolean"},
+				}),
+				"required": []string{"old_id", "title", "body"},
 			},
 		},
 		{

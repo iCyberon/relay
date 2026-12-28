@@ -11,6 +11,7 @@ import (
 )
 
 func TestMCPServeRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	st := store.New(t.TempDir())
 
 	requests := []string{
@@ -31,6 +32,9 @@ func TestMCPServeRoundTrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"relay_release","arguments":{"room":"mcp-demo","as":"claude","all":true}}}`,
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"relay_pin_set","arguments":{"room":"mcp-demo","from":"claude","key":"port","value":"8080"}}}`,
 		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"relay_pins","arguments":{"room":"mcp-demo"}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"relay_mem_init","arguments":{"room":"mcp-demo","mode":"relay-md","write_target":"relay-md"}}}`,
+		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"relay_mem_save","arguments":{"room":"mcp-demo","as":"claude","title":"API port","body":"Server runs on 8080"}}}`,
+		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"relay_mem_recall","arguments":{"room":"mcp-demo","query":"8080"}}}`,
 	}
 
 	input := strings.Join(requests, "\n") + "\n"
@@ -40,8 +44,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 16 {
-		t.Fatalf("expected 16 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
+	if len(lines) != 19 {
+		t.Fatalf("expected 19 JSON-RPC responses, got %d:\n%s", len(lines), out.String())
 	}
 
 	var initResp struct {
@@ -68,8 +72,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("parse list resp: %v", err)
 	}
-	if len(listResp.Result.Tools) != 18 {
-		t.Fatalf("expected 18 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 23 {
+		t.Fatalf("expected 23 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	if !strings.Contains(lines[5], "schema ready") {
@@ -83,5 +87,8 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(lines[12], "internal/auth/") || !strings.Contains(lines[15], "8080") {
 		t.Fatalf("expected claims/pins responses, got:\n%s\n%s", lines[12], lines[15])
+	}
+	if !strings.Contains(lines[18], "API port") {
+		t.Fatalf("expected memory recall response, got: %s", lines[18])
 	}
 }

@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/store"
@@ -22,12 +23,14 @@ type settingsActionDoneMsg struct {
 }
 
 type settingsSnapshot struct {
-	Config    store.StoreConfig
-	KeyInfo   minamo.ResolvedKey
-	KeyErr    string
-	RoomState minamo.RoomState
-	HubState  minamo.HubState
-	RexEnv    rex.Env
+	Config      store.StoreConfig
+	KeyInfo     minamo.ResolvedKey
+	KeyErr      string
+	RoomState   minamo.RoomState
+	HubState    minamo.HubState
+	RexEnv      rex.Env
+	MemDetected int
+	MemSources  int
 }
 
 type settingItem struct {
@@ -45,6 +48,11 @@ var settingItems = []settingItem{
 	{ID: "minamo.api_url", Section: "MINAMO", Label: "API URL", Hint: "HTTPS origin (empty = default)", Text: true},
 	{ID: "minamo.stream_id", Section: "MINAMO", Label: "Stream ID", Hint: "Optional override (empty = auto)", Text: true},
 	{ID: "minamo.key", Section: "MINAMO", Label: "API / MCP key", Hint: "Stored masked ('-' clears override)", Text: true, Secret: true},
+	{ID: "mem.mode", Section: "MEMORY", Label: "Memory mode", Hint: "bridge | relay-md | disabled"},
+	{ID: "mem.write_target", Section: "MEMORY", Label: "Write target", Hint: "relay-md | folder | command | none"},
+	{ID: "mem.bridge_harnesses", Section: "MEMORY", Label: "Bridge harness files", Hint: "Read-only AGENTS/CLAUDE/Cursor/auto-mem"},
+	{ID: "mem.folder", Section: "MEMORY", Label: "BYO folder path", Hint: "Markdown/Obsidian vault path", Text: true},
+	{ID: "mem.recall_cmd", Section: "MEMORY", Label: "Custom recall cmd", Hint: "JSON stdin/stdout hook", Text: true},
 	{ID: "clean.auto", Section: "CLEANUP", Label: "Auto-clean idle rooms", Hint: "Prune stale idle rooms every 6h"},
 	{ID: "clean.older_than", Section: "CLEANUP", Label: "Stale threshold", Hint: "3d | 7d | 14d | 30d"},
 	{ID: "ui.log_style", Section: "DISPLAY", Label: "Signal log layout", Hint: "split | grouped (session)"},
@@ -52,10 +60,21 @@ var settingItems = []settingItem{
 }
 
 var (
-	minamoModes    = []string{"high-signal", "all", "manual"}
-	cleanWindows   = []string{"3d", "7d", "14d", "30d"}
-	notifyModeList = []string{"auto", "bell", "osc9", "desktop", "off"}
+	minamoModes       = []string{"high-signal", "all", "manual"}
+	memoryModes       = []string{memory.ModeBridge, memory.ModeRelayMD, memory.ModeDisabled}
+	memoryWriteTarget = []string{memory.WriteRelayMD, memory.WriteFolder, memory.WriteCommand, memory.WriteNone}
+	cleanWindows      = []string{"3d", "7d", "14d", "30d"}
+	notifyModeList    = []string{"auto", "bell", "osc9", "desktop", "off"}
 )
+
+func settingIndexByID(id string) int {
+	for i, it := range settingItems {
+		if it.ID == id {
+			return i
+		}
+	}
+	return 0
+}
 
 func (m *Model) loadSettingsSnapshot() {
 	cfg := m.store.LoadConfig()
@@ -76,6 +95,8 @@ func (m *Model) loadSettingsSnapshot() {
 	} else {
 		snap.KeyInfo = rk
 	}
+	snap.MemDetected = len(memory.DetectExisting(m.activeRoom.Dir, ""))
+	snap.MemSources = len(memory.Open(m.store, m.activeRoom, "").Sources())
 	m.settings = snap
 }
 
@@ -139,6 +160,25 @@ func (m Model) settingDisplayValue(id string) string {
 			return fmt.Sprintf("configured (%s/%s)", m.settings.KeyInfo.Source, m.settings.KeyInfo.Kind)
 		}
 		return fmt.Sprintf("configured (%s)", m.settings.KeyInfo.Source)
+	case "mem.mode":
+		return memory.NormalizeMode(cfg.Memory.Mode)
+	case "mem.write_target":
+		return memory.NormalizeWriteTarget(cfg.Memory.WriteTarget)
+	case "mem.bridge_harnesses":
+		if cfg.Memory.BridgeHarnesses {
+			return "ON"
+		}
+		return "OFF"
+	case "mem.folder":
+		if strings.TrimSpace(cfg.Memory.FolderPath) != "" {
+			return cfg.Memory.FolderPath
+		}
+		return "not set"
+	case "mem.recall_cmd":
+		if strings.TrimSpace(cfg.Memory.RecallCmd) != "" {
+			return cfg.Memory.RecallCmd
+		}
+		return "not set"
 	case "clean.auto":
 		if cfg.AutoClean {
 			return "ON"
@@ -200,6 +240,25 @@ func (m *Model) applySettingAdjust(item settingItem, dir int) tea.Cmd {
 	case "minamo.mode":
 		cfg.Minamo.Mode = cycleValue(minamoModes, minamo.NormalizeMode(cfg.Minamo.Mode), dir)
 		m.saveSettingsConfig(cfg, "minamo mode: "+cfg.Minamo.Mode)
+	case "mem.mode":
+		cfg.Memory.Onboarded = true
+		cfg.Memory.Mode = cycleValue(memoryModes, memory.NormalizeMode(cfg.Memory.Mode), dir)
+		m.memOnboardNeeded = false
+		m.saveSettingsConfig(cfg, "memory mode: "+cfg.Memory.Mode)
+	case "mem.write_target":
+		cfg.Memory.Onboarded = true
+		cfg.Memory.WriteTarget = cycleValue(memoryWriteTarget, memory.NormalizeWriteTarget(cfg.Memory.WriteTarget), dir)
+		m.memOnboardNeeded = false
+		m.saveSettingsConfig(cfg, "memory write target: "+cfg.Memory.WriteTarget)
+	case "mem.bridge_harnesses":
+		cfg.Memory.Onboarded = true
+		cfg.Memory.BridgeHarnesses = !cfg.Memory.BridgeHarnesses
+		m.memOnboardNeeded = false
+		state := "off"
+		if cfg.Memory.BridgeHarnesses {
+			state = "on"
+		}
+		m.saveSettingsConfig(cfg, "harness memory bridge: "+state)
 	case "clean.auto":
 		cfg.AutoClean = !cfg.AutoClean
 		state := "off"
@@ -244,6 +303,12 @@ func (m *Model) beginSettingEdit(item settingItem) tea.Cmd {
 		m.settingsInput.EchoMode = textinput.EchoPassword
 		m.settingsInput.Placeholder = "paste key (or '-' to clear config override)"
 		m.settingsInput.SetValue("")
+	case "mem.folder":
+		m.settingsInput.Placeholder = "/path/to/markdown/vault"
+		m.settingsInput.SetValue(m.settings.Config.Memory.FolderPath)
+	case "mem.recall_cmd":
+		m.settingsInput.Placeholder = "custom recall CLI command (JSON stdin/stdout)"
+		m.settingsInput.SetValue(m.settings.Config.Memory.RecallCmd)
 	}
 	m.settingsInput.Focus()
 	return textinput.Blink
@@ -288,6 +353,22 @@ func (m *Model) commitSettingEdit() {
 		}
 		cfg.Minamo.Key = raw
 		m.saveSettingsConfig(cfg, "minamo key saved (masked)")
+	case "mem.folder":
+		cfg.Memory.Onboarded = true
+		cfg.Memory.FolderPath = raw
+		if raw != "" {
+			cfg.Memory.Mode = memory.ModeBridge
+		}
+		m.memOnboardNeeded = false
+		m.saveSettingsConfig(cfg, "memory folder updated")
+	case "mem.recall_cmd":
+		cfg.Memory.Onboarded = true
+		cfg.Memory.RecallCmd = raw
+		if raw != "" {
+			cfg.Memory.Mode = memory.ModeBridge
+		}
+		m.memOnboardNeeded = false
+		m.saveSettingsConfig(cfg, "memory recall command updated")
 	}
 }
 
@@ -444,18 +525,23 @@ func (m Model) renderSettingsList(w, h int) string {
 		RenderDitherRule(innerW, ColPhosphor),
 	}
 
+	var bodyLines []string
+	selLine := 0
 	lastSection := ""
 	for i, item := range settingItems {
 		if item.Section != lastSection {
 			lastSection = item.Section
-			if len(lines) > 2 {
-				lines = append(lines, "")
+			if len(bodyLines) > 0 {
+				bodyLines = append(bodyLines, "")
 			}
-			lines = append(lines, lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render(item.Section))
+			bodyLines = append(bodyLines, lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render(item.Section))
 		}
 
 		val := m.settingDisplayValue(item.ID)
 		selected := i == m.settingsIdx
+		if selected {
+			selLine = len(bodyLines)
+		}
 		bg := HexObsidian
 		rail := "  "
 		labelCol := HexText
@@ -483,16 +569,24 @@ func (m Model) renderSettingsList(w, h int) string {
 			pad = 0
 		}
 		railStyle := lipgloss.NewStyle().Background(bg).Foreground(HexCodex).Bold(true)
-		lines = append(lines, railStyle.Render(rail)+row+lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad)))
+		bodyLines = append(bodyLines, railStyle.Render(rail)+row+lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad)))
 		if selected && item.Hint != "" {
 			hint := lipgloss.NewStyle().Background(bg).Foreground(HexMuted).Render(truncate(item.Hint, innerW-2))
 			hpad := innerW - 2 - lipgloss.Width(hint)
 			if hpad < 0 {
 				hpad = 0
 			}
-			lines = append(lines, lipgloss.NewStyle().Background(bg).Render("  ")+hint+lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", hpad)))
+			bodyLines = append(bodyLines, lipgloss.NewStyle().Background(bg).Render("  ")+hint+lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", hpad)))
 		}
 	}
+
+	avail := max(1, innerH-len(lines))
+	start := 0
+	if len(bodyLines) > avail {
+		start = clampInt(selLine-avail/2, 0, len(bodyLines)-avail)
+	}
+	end := min(len(bodyLines), start+avail)
+	lines = append(lines, bodyLines[start:end]...)
 
 	if len(lines) > innerH {
 		lines = lines[:innerH]
@@ -582,6 +676,13 @@ func (m Model) renderSettingsStatus(w, h int) string {
 		lipgloss.NewStyle().Foreground(HexText).MaxWidth(innerW).Render("  b   start/end room board"),
 		lipgloss.NewStyle().Foreground(HexText).MaxWidth(innerW).Render("  P   sync room page"),
 		lipgloss.NewStyle().Foreground(HexText).MaxWidth(innerW).Render("  H   sync multi-room hub page"),
+		"",
+		lipgloss.NewStyle().Foreground(HexCodex).Bold(true).MaxWidth(innerW).Render("MEMORY BRIDGE"),
+		RenderDitherRule(innerW, ColBorderDim),
+		kv("onboarded", fmt.Sprintf("%v", m.settings.Config.Memory.Onboarded), HexText),
+		kv("mode", memory.NormalizeMode(m.settings.Config.Memory.Mode), HexCodex),
+		kv("write", memory.NormalizeWriteTarget(m.settings.Config.Memory.WriteTarget), HexText),
+		kv("sources", fmt.Sprintf("%d active (%d local)", m.settings.MemSources, m.settings.MemDetected), HexText),
 		"",
 		lipgloss.NewStyle().Foreground(HexCodex).Bold(true).MaxWidth(innerW).Render("ENVIRONMENT"),
 		RenderDitherRule(innerW, ColBorderDim),

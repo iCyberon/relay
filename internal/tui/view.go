@@ -80,6 +80,9 @@ func (m Model) View() string {
 	if m.pickerOpen {
 		return prefix + m.renderRoomPicker(w, h)
 	}
+	if m.memOnboardOpen {
+		return prefix + m.renderMemoryOnboardingModal(w, h)
+	}
 	return prefix + screen
 }
 
@@ -909,6 +912,11 @@ func (m Model) renderDashboard(w, h int) string {
 		parts = append(parts, lipgloss.NewStyle().Foreground(col).MaxWidth(w).Render("  ◌ "+m.cleanupAdvice.Message))
 		usedH++
 	}
+	if m.memOnboardNeeded && !m.demoMode {
+		msg := fmt.Sprintf("  ◈ Memory bridge not configured (%d local sources detected) · press M to configure", m.memDetectedCount)
+		parts = append(parts, lipgloss.NewStyle().Foreground(HexCyan).MaxWidth(w).Render(msg))
+		usedH++
+	}
 
 	secHead := lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render("◉ ACTIVE ROOMS — 1-9 or click to jump · r search all")
 	parts = append(parts, secHead)
@@ -1160,6 +1168,35 @@ func (m Model) renderFooter(w int) string {
 	return composer
 }
 
+func (m Model) renderMemoryOnboardingModal(w, h int) string {
+	boxW := min(68, max(32, w-6))
+	innerW := max(20, boxW-4)
+	lines := []string{
+		lipgloss.NewStyle().Foreground(HexCodex).Bold(true).Render("◈ SHARED MEMORY BRIDGE SETUP"),
+		RenderDitherRule(innerW, ColPhosphor),
+		lipgloss.NewStyle().Foreground(HexText).MaxWidth(innerW).Render(
+			fmt.Sprintf("Detected %d local harness memory file(s). Relay bridges existing setups instead of replacing them.", m.memDetectedCount),
+		),
+		"",
+		lipgloss.NewStyle().Foreground(HexBright).MaxWidth(innerW).Render("  1  Bridge detected memories + Relay Markdown (default, repo-external)"),
+		lipgloss.NewStyle().Foreground(HexBright).MaxWidth(innerW).Render("  2  Use an existing Markdown / Obsidian folder"),
+		lipgloss.NewStyle().Foreground(HexBright).MaxWidth(innerW).Render("  3  Use a custom CLI memory adapter (JSON stdin/stdout)"),
+		lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("  4  Disable shared memory bridge"),
+		"",
+		RenderDitherRule(innerW, ColBorderDim),
+		lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("press 1-4 to choose · esc dismiss for now"),
+	}
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(HexBorderAct).
+		Background(HexObsidian).
+		Width(boxW - 2).
+		Padding(0, 1).
+		Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box,
+		lipgloss.WithWhitespaceBackground(HexObsidian))
+}
+
 func (m Model) renderContextDrawer(w, h int) string {
 	innerW := max(12, w-4)
 	innerH := max(1, h-2)
@@ -1195,6 +1232,15 @@ func (m Model) renderContextDrawer(w, h int) string {
 			if c.Note != "" {
 				lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).MaxWidth(innerW).Render("    "+truncate(c.Note, innerW-4)))
 			}
+		}
+	}
+	lines = append(lines, "", lipgloss.NewStyle().Foreground(HexAmber).Bold(true).MaxWidth(innerW).Render(fmt.Sprintf("🧠 SHARED MEMORY (%d)", len(m.memNotes))))
+	if len(m.memNotes) == 0 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(HexMuted).Italic(true).MaxWidth(innerW).Render("  M onboard · relay mem save"))
+	} else {
+		for _, n := range m.memNotes {
+			line := fmt.Sprintf("  [%s] %s", n.Source, truncate(n.Title, max(6, innerW-len(n.Source)-6)))
+			lines = append(lines, lipgloss.NewStyle().Foreground(HexCyan).MaxWidth(innerW).Render(line))
 		}
 	}
 	if len(lines) > innerH {

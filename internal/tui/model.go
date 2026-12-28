@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/icyberon/relay/internal/harness"
+	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/store"
 )
@@ -30,12 +31,17 @@ const (
 type tickMsg time.Time
 type refreshTriggerMsg time.Time
 type refreshMsg struct {
-	rooms  []store.RoomSummary
-	peers  []store.Peer
-	events []store.Event
-	claims []store.Claim
-	pins   []store.Pin
-	err    error
+	rooms    []store.RoomSummary
+	peers    []store.Peer
+	events   []store.Event
+	claims   []store.Claim
+	pins     []store.Pin
+	memNotes []memory.Note
+	err      error
+}
+type memCheckMsg struct {
+	needed   bool
+	detected int
 }
 type clearAlertMsg struct{}
 type cleanupAdviceMsg store.CleanupAdvice
@@ -77,6 +83,7 @@ type Model struct {
 	events       []store.Event
 	claims       []store.Claim
 	pins         []store.Pin
+	memNotes     []memory.Note
 	lastSeenSeq  int64
 	activityHist []float64
 
@@ -119,6 +126,10 @@ type Model struct {
 	settingsEditing bool
 	settingsInput   textinput.Model
 	settings        settingsSnapshot
+
+	memOnboardNeeded bool
+	memDetectedCount int
+	memOnboardOpen   bool
 
 	composing bool
 	input     textinput.Model
@@ -212,6 +223,7 @@ func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.refreshCmd(),
 		m.cleanupCheckCmd(),
+		m.memCheckCmd(),
 		animTickCmd(),
 		pollTickCmd(),
 	}
@@ -232,6 +244,21 @@ func (m Model) cleanupCheckCmd() tea.Cmd {
 			return nil
 		}
 		return cleanupAdviceMsg(adv)
+	}
+}
+
+func (m Model) memCheckCmd() tea.Cmd {
+	st := m.store
+	room := m.activeRoom
+	if m.demoMode {
+		return nil
+	}
+	return func() tea.Msg {
+		cfg := st.LoadConfig().Memory
+		if cfg.Onboarded {
+			return memCheckMsg{needed: false}
+		}
+		return memCheckMsg{needed: true, detected: len(memory.DetectExisting(room.Dir, ""))}
 	}
 }
 
@@ -275,12 +302,19 @@ func (m Model) refreshCmd() tea.Cmd {
 		}
 		claims, _ := st.Claims(active)
 		pins, _ := st.Pins(active)
+		var memNotes []memory.Note
+		if br := memory.Open(st, active, ""); br.Enabled() && br.Config.Onboarded {
+			mctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			memNotes, _ = br.Recall(mctx, memory.RecallQuery{Limit: 5})
+			cancel()
+		}
 		return refreshMsg{
-			rooms:  rooms,
-			peers:  peers,
-			events: evs,
-			claims: claims,
-			pins:   pins,
+			rooms:    rooms,
+			peers:    peers,
+			events:   evs,
+			claims:   claims,
+			pins:     pins,
+			memNotes: memNotes,
 		}
 	}
 }
@@ -379,6 +413,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case memCheckMsg:
+		m.memOnboardNeeded = msg.needed
+		m.memDetectedCount = msg.detected
+		return m, nil
+
 	case refreshMsg:
 		if msg.err != nil {
 			m.statusMsg = msg.err.Error()
@@ -401,6 +440,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.peers = msg.peers
 		m.claims = msg.claims
 		m.pins = msg.pins
+		m.memNotes = msg.memNotes
 
 		prevSeq := m.lastSeenSeq
 		m.events = msg.events
@@ -594,6 +634,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		if m.memOnboardOpen {
+			switch msg.String() {
+			case "esc", "M":
+				m.memOnboardOpen = false
+				return m, nil
+			case "1":
+				cfg := m.store.LoadConfig()
+				cfg.Memory.Onboarded = true
+				cfg.Memory.Mode = memory.ModeBridge
+				cfg.Memory.WriteTarget = memory.WriteRelayMD
+				cfg.Memory.BridgeHarnesses = true
+				_ = m.store.SaveConfig(cfg)
+				m.memOnboardOpen = false
+				m.memOnboardNeeded = false
+				m.statusMsg = "memory bridge enabled (relay-md + harness sources)"
+				m.statusErr = false
+				return m, m.refreshCmd()
+			case "2":
+				m.memOnboardOpen = false
+				m.openSettings()
+				m.settingsIdx = settingIndexByID("mem.folder")
+				return m, m.beginSettingEdit(settingItems[m.settingsIdx])
+			case "3":
+				m.memOnboardOpen = false
+				m.openSettings()
+				m.settingsIdx = settingIndexByID("mem.recall_cmd")
+				return m, m.beginSettingEdit(settingItems[m.settingsIdx])
+			case "4":
+				cfg := m.store.LoadConfig()
+				cfg.Memory.Onboarded = true
+				cfg.Memory.Mode = memory.ModeDisabled
+				cfg.Memory.WriteTarget = memory.WriteNone
+				_ = m.store.SaveConfig(cfg)
+				m.memOnboardOpen = false
+				m.memOnboardNeeded = false
+				m.memNotes = nil
+				m.statusMsg = "memory bridge disabled"
+				m.statusErr = false
+				return m, nil
+			}
+			return m, nil
+		}
+
 		if m.pickerOpen {
 			matches := m.filteredRooms()
 			switch msg.String() {
@@ -649,6 +732,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.pendingAlertSeq != "" {
 				return m, func() tea.Msg { return clearAlertMsg{} }
+			}
+			return m, nil
+		case "M":
+			m.memOnboardOpen = true
+			if m.memDetectedCount == 0 && !m.demoMode {
+				m.memDetectedCount = len(memory.DetectExisting(m.activeRoom.Dir, ""))
 			}
 			return m, nil
 		case "d":

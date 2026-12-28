@@ -149,14 +149,14 @@ func TestSettingsLiveTogglesAndDemoGuard(t *testing.T) {
 	m.height = 30
 	m.openSettings()
 
-	m.settingsIdx = 7
+	m.settingsIdx = settingIndexByID("ui.log_style")
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	if m.logStyle != logStyleGrouped {
 		t.Fatalf("expected logStyle toggled to grouped, got %d", m.logStyle)
 	}
 
-	m.settingsIdx = 8
+	m.settingsIdx = settingIndexByID("ui.notify")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	if m.notifyMode != "bell" {

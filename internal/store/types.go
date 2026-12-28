@@ -19,8 +19,9 @@ const (
 	EventTypePeerPong   = "peer.pong"
 	EventTypeClaim      = "claim"
 	EventTypeRelease    = "release"
-	EventTypePin        = "pin"
-	EventTypeStatus     = "status"
+	EventTypePin           = "pin"
+	EventTypeStatus        = "status"
+	EventTypeMemoryUpdated = "memory.updated"
 )
 
 const (
@@ -133,12 +134,25 @@ type MinamoConfig struct {
 	Mode     string `json:"mode,omitempty"`
 }
 
+type MemoryConfig struct {
+	Onboarded       bool   `json:"onboarded"`
+	Mode            string `json:"mode,omitempty"`
+	WriteTarget     string `json:"write_target,omitempty"`
+	FolderPath      string `json:"folder_path,omitempty"`
+	RecallCmd       string `json:"recall_cmd,omitempty"`
+	SaveCmd         string `json:"save_cmd,omitempty"`
+	BridgeHarnesses bool   `json:"bridge_harnesses"`
+	MaxDigestLines  int    `json:"max_digest_lines,omitempty"`
+	MaxDigestBytes  int    `json:"max_digest_bytes,omitempty"`
+}
+
 type StoreConfig struct {
 	AutoClean       bool         `json:"auto_clean"`
 	CleanOlderThan  string       `json:"clean_older_than"`
 	LastCleanPrompt time.Time    `json:"last_clean_prompt,omitempty"`
 	LastAutoClean   time.Time    `json:"last_auto_clean,omitempty"`
 	Minamo          MinamoConfig `json:"minamo,omitempty"`
+	Memory          MemoryConfig `json:"memory,omitempty"`
 }
 
 type CleanOptions struct {

@@ -19,6 +19,7 @@ import (
 	"github.com/icyberon/relay/internal/buildinfo"
 	"github.com/icyberon/relay/internal/harness"
 	"github.com/icyberon/relay/internal/mcp"
+	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
 	"github.com/icyberon/relay/internal/skill"
@@ -83,6 +84,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdRex(rest, stdout, stderr)
 	case "minamo":
 		return cmdMinamo(rest, stdout, stderr)
+	case "mem", "memory":
+		return cmdMem(rest, stdout, stderr)
 	case "mcp":
 		return cmdMCP(rest, stdin, stdout, stderr)
 	case "install-skill":
@@ -235,8 +238,37 @@ func cmdJoin(args []string, stdout, stderr io.Writer) int {
 		return ExitErr
 	}
 
+	cfg := st.LoadConfig().Memory
+	br := memory.Open(st, room, "")
+	memNeedsSetup := !cfg.Onboarded
+	var memDigest string
+	var memCount int
+	if cfg.Onboarded && br.Enabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		memDigest, memCount, _ = br.Digest(ctx)
+		cancel()
+	}
+
 	if cf.asJSON {
-		writeJSON(stdout, res)
+		out := map[string]any{
+			"peer":   res.Peer,
+			"room":   res.Room,
+			"peers":  res.Peers,
+			"cursor": res.Cursor,
+		}
+		if len(res.Claims) > 0 {
+			out["claims"] = res.Claims
+		}
+		if len(res.Pins) > 0 {
+			out["pins"] = res.Pins
+		}
+		if memNeedsSetup {
+			out["memory_needs_setup"] = true
+			out["memory_detected_count"] = len(memory.DetectExisting(room.Dir, ""))
+		} else if memDigest != "" {
+			out["memory_digest"] = memDigest
+		}
+		writeJSON(stdout, out)
 		return ExitOK
 	}
 
@@ -273,6 +305,11 @@ func cmdJoin(args []string, stdout, stderr io.Writer) int {
 			}
 			fmt.Fprintln(stdout, ")")
 		}
+	}
+	if memNeedsSetup {
+		fmt.Fprintf(stdout, "memory: not onboarded (%d local sources detected) — run 'relay mem init' or ask user\n", len(memory.DetectExisting(room.Dir, "")))
+	} else if memCount > 0 {
+		fmt.Fprintf(stdout, "memory: %d bridged note(s) available (run 'relay mem recall' or 'relay mem recall --path <file>')\n", memCount)
 	}
 	fmt.Fprintf(stdout, "next: relay wait --as %s --after %d --timeout 10m\n", res.Peer.ID, res.Cursor)
 	return ExitOK
@@ -383,6 +420,9 @@ func cmdSend(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, " [no-reply]")
 	}
 	fmt.Fprintln(stdout)
+	if (ev.Kind == store.KindDone || ev.Kind == store.KindHandoff) && memory.Open(st, room, "").Enabled() {
+		fmt.Fprintf(stdout, "hint: worth remembering across agents? relay mem save --title \"...\" --body \"...\" --as %s\n", ev.From)
+	}
 	return ExitOK
 }
 
@@ -668,7 +708,8 @@ func cmdClaim(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "relay claim: %v\n", err)
 		return ExitErr
 	}
-	res, err := store.New(cf.storeDir).Claim(room, store.ClaimRequest{
+	st := store.New(cf.storeDir)
+	res, err := st.Claim(room, store.ClaimRequest{
 		Path:  fs.Arg(0),
 		Owner: as,
 		Note:  note,
@@ -686,11 +727,27 @@ func cmdClaim(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "relay claim: %v\n", err)
 		return ExitErr
 	}
+	var memHints []memory.Note
+	if br := memory.Open(st, room, ""); br.Enabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		memHints, _ = br.Recall(ctx, memory.RecallQuery{Path: res.Claim.Path, Limit: 3})
+		cancel()
+	}
 	if cf.asJSON {
-		writeJSON(stdout, res)
+		out := map[string]any{"claim": res.Claim}
+		if len(memHints) > 0 {
+			out["memory_hints"] = memHints
+		}
+		writeJSON(stdout, out)
 		return ExitOK
 	}
 	fmt.Fprintf(stdout, "claimed %s as=%s\n", res.Claim.Path, res.Claim.Owner)
+	if len(memHints) > 0 {
+		fmt.Fprintf(stdout, "memory notes for %s (%d):\n", res.Claim.Path, len(memHints))
+		for _, n := range memHints {
+			fmt.Fprintf(stdout, "  - [%s] %s: %s\n", n.Source, n.Title, n.Summary)
+		}
+	}
 	return ExitOK
 }
 
@@ -1269,7 +1326,7 @@ func printEvents(w io.Writer, evs []store.Event) {
 	for _, ev := range evs {
 		ts := ev.Timestamp.Local().Format("15:04:05")
 		switch ev.Type {
-		case store.EventTypePeerJoined, store.EventTypePeerLeft, store.EventTypePeerPing, store.EventTypePeerPong, store.EventTypeClaim, store.EventTypeRelease, store.EventTypePin:
+		case store.EventTypePeerJoined, store.EventTypePeerLeft, store.EventTypePeerPing, store.EventTypePeerPong, store.EventTypeClaim, store.EventTypeRelease, store.EventTypePin, store.EventTypeMemoryUpdated:
 			fmt.Fprintf(w, "#%d [%s] (%s) %s\n", ev.Seq, ts, ev.Type, ev.Body)
 		default:
 			flags := ""
@@ -1331,6 +1388,8 @@ Usage:
   relay rex [status|open|focus|capture]                 Rex terminal integration & pane control
   relay minamo [status|config|send|sync|bridge|board|page]
                                                         Minamo rich events, boards & pages
+  relay mem [init|status|sources|recall|save|supersede|lint]
+                                                        Cross-harness shared memory bridge
   relay mcp                                             Run stdio MCP server
   relay harnesses                                       List all 25 supported harnesses & detection status
   relay skills [status|install|update]                  Inspect, install, or update SKILL.md files

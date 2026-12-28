@@ -172,6 +172,28 @@ Relay can stream high-signal room events, live room boards, and workspace/room p
   relay minamo page [sync|status|comments|reply] [--hub] [--notify]
   ```
 
+## Shared Memory Bridge
+
+Relay acts as a **bridge** between existing agent memory setups and multi-agent rooms — never replacing what you already use:
+
+- **4 pluggable adapters**:
+  - `relay-md` *(default, repo-external)*: `$RELAY_STORE/memory/<project>/` with capped `INDEX.md` + `notes/*.md` (`rev` optimistic lock, `status: active|superseded`).
+  - `folder`: BYO Markdown / Obsidian vault (write-safe: new note or `--append`; overwriting existing notes requires `--force`).
+  - `harness-native` *(read-only)*: auto-detects `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.claude/rules/*.md`, `.cursor/rules/*.mdc`, and Claude Code auto-memory (`~/.claude/projects/.../memory/*.md`).
+  - `command`: custom CLI hook (`--recall-cmd` / `--save-cmd`, JSON over stdin/stdout) for Mem0, Letta, SQLite/FTS scripts, or any external store.
+- **First-run onboarding**: Press `M` in the TUI (or run `relay mem init`) — unconfigured `relay join` responses also flag `memory_needs_setup: true` so agents can ask you once.
+- **Room triggers**: `relay join` surfaces a capped `memory_digest`, `relay claim <path>` recalls path-matching notes, and `relay mem save` / `supersede` emit a `memory.updated` room event.
+- **Commands**:
+  ```bash
+  relay mem init [--mode bridge|relay-md|disabled] [--write relay-md|folder|command|none] [--folder <dir>]
+  relay mem status [--json]
+  relay mem sources [--json]
+  relay mem recall [query...] [--path <file>] [--tag <t>] [--all]
+  relay mem save --title "..." --body "..." [--paths a,b] [--tags x,y] [--append|--force]
+  relay mem supersede <old-id> --title "..." --body "..."
+  relay mem lint
+  ```
+
 ## Storage
 
 Zero daemon, zero CGo. Rooms live under `$RELAY_STORE` (default `/tmp/relay/rooms/<room-id>/`) using `flock`-protected append-only `events.jsonl` and atomic JSON state files.

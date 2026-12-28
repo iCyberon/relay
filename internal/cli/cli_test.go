@@ -233,3 +233,42 @@ func TestMinamoConfigStatusAndAutoPublish(t *testing.T) {
 		t.Fatalf("handoff should auto-publish once: code=%d hits=%d err=%s", code, hits.Load(), errOut)
 	}
 }
+
+func TestMemoryBridgeCLIAndRoomEvent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	storeDir := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, errOut := run("mem", "init", "--store", storeDir, "--room", "memroom", "--mode", "relay-md", "--write", "relay-md")
+	if code != ExitOK || !strings.Contains(out, "mode=relay-md") {
+		t.Fatalf("mem init failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("mem", "save", "--store", storeDir, "--room", "memroom", "--as", "claude", "--title", "Token TTL", "--body", "Use 5m cache TTL.", "--paths", "internal/auth/**")
+	if code != ExitOK || !strings.Contains(out, "token-ttl") {
+		t.Fatalf("mem save failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("log", "--store", storeDir, "--room", "memroom", "--last", "5")
+	if code != ExitOK || !strings.Contains(out, "memory.updated") {
+		t.Fatalf("expected memory.updated in log (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("claim", "internal/auth/jwt.go", "--store", storeDir, "--room", "memroom", "--as", "codex")
+	if code != ExitOK || !strings.Contains(out, "Token TTL") {
+		t.Fatalf("expected claim to surface memory note (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("mem", "supersede", "token-ttl", "--store", storeDir, "--room", "memroom", "--title", "Token TTL v2", "--body", "Use 2m cache TTL.")
+	if code != ExitOK || !strings.Contains(out, "token-ttl-v2") {
+		t.Fatalf("mem supersede failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = run("mem", "recall", "--store", storeDir, "--room", "memroom", "--path", "internal/auth/jwt.go")
+	if code != ExitOK || !strings.Contains(out, "Token TTL v2") || strings.Contains(out, "Token TTL —") {
+		t.Fatalf("expected only active token-ttl-v2 (%d): %s %s", code, out, errOut)
+	}
+	code, _, errOut = run("mem", "lint", "--store", storeDir, "--room", "memroom")
+	if code != ExitOK {
+		t.Fatalf("mem lint failed (%d): %s", code, errOut)
+	}
+}
