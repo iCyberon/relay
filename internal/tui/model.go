@@ -228,7 +228,7 @@ func (m Model) Init() tea.Cmd {
 		pollTickCmd(),
 	}
 	if m.demoMode {
-		go runDemoTraffic(m.ctx, m.store, m.activeRoom)
+		go store.RunDemoTraffic(m.ctx, m.store, m.activeRoom)
 	}
 	return tea.Batch(cmds...)
 }
@@ -1604,76 +1604,4 @@ func Run(cfg Config) error {
 	}
 	m.cancel()
 	return err
-}
-
-func runDemoTraffic(ctx context.Context, st *store.Store, room store.RoomMeta) {
-	_, _ = st.Join(room, store.JoinRequest{Name: "claude", Harness: "claude", Model: "opus-4", Role: "backend & API", Replace: true})
-	_, _ = st.Join(room, store.JoinRequest{Name: "codex", Harness: "codex", Model: "gpt-5-codex", Role: "tests & perf", Replace: true})
-	_, _ = st.Join(room, store.JoinRequest{Name: "antigravity", Harness: "antigravity", Model: "gemini-pro", Role: "UI & TUI", Replace: true})
-	_, _ = st.Join(room, store.JoinRequest{Name: "cursor", Harness: "cursor", Model: "sonnet-4", Role: "frontend & types", Replace: true})
-
-	extraActive := []struct {
-		meta store.RoomMeta
-		peer store.JoinRequest
-		msg  store.SendRequest
-	}{
-		{
-			meta: store.RoomMeta{ID: "room-payments-api", Name: "payments-api", Dir: "~/Work/payments-api"},
-			peer: store.JoinRequest{Name: "claude", Harness: "claude", Model: "opus-4", Role: "webhooks", Replace: true},
-			msg:  store.SendRequest{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindQuestion, Body: "Should Stripe webhook idempotency keys expire after 24h or 72h?"},
-		},
-		{
-			meta: store.RoomMeta{ID: "room-mobile-ios", Name: "mobile-ios", Dir: "~/Work/mobile-ios"},
-			peer: store.JoinRequest{Name: "antigravity", Harness: "antigravity", Model: "gemini-pro", Role: "SwiftUI", Replace: true},
-			msg:  store.SendRequest{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Regenerated Swift DTOs for expires_in countdown."},
-		},
-		{
-			meta: store.RoomMeta{ID: "room-infra-tf", Name: "infra-tf", Dir: "~/Work/infra-tf"},
-			peer: store.JoinRequest{Name: "pi", Harness: "pi", Model: "sonnet", Role: "terraform", Replace: true},
-			msg:  store.SendRequest{From: "pi", FromHarness: "pi", To: "@all", Kind: store.KindHandoff, Body: "Staging RDS parameter group diff ready for review."},
-		},
-	}
-	for _, r := range extraActive {
-		_, _ = st.Join(r.meta, r.peer)
-		_, _ = st.Send(r.meta, r.msg)
-	}
-
-	idle := []struct {
-		meta store.RoomMeta
-		body string
-	}{
-		{store.RoomMeta{ID: "room-analytics-etl", Name: "analytics-etl", Dir: "~/Work/analytics-etl"}, "Partition pruning benchmark +3.2x."},
-		{store.RoomMeta{ID: "room-docs-portal", Name: "docs-portal", Dir: "~/Work/docs-portal"}, "Published v2 API migration guide."},
-		{store.RoomMeta{ID: "room-sdk-go", Name: "sdk-go", Dir: "~/Work/sdk-go"}, "Context cancellation tests green."},
-		{store.RoomMeta{ID: "room-edge-proxy", Name: "edge-proxy", Dir: "~/Work/edge-proxy"}, "Rate limiter sliding window verified."},
-	}
-	for _, r := range idle {
-		_, _ = st.Send(r.meta, store.SendRequest{From: "claude", FromHarness: "claude", To: "@all", Kind: store.KindDone, NoReply: true, Body: r.body})
-		_, _ = st.Leave(r.meta, "claude")
-	}
-
-	script := []store.SendRequest{
-		{From: "claude", FromHarness: "claude", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Starting auth token rotation refactor across internal/auth."},
-		{From: "claude", FromHarness: "claude", To: "codex", Kind: store.KindHandoff, Attachments: []string{"internal/auth/jwt.go"}, Body: "Rotated signing keys to Ed25519 in jwt.go:42-98.\nKey ID header added on every issued token.\nReady for race + expiry tests."},
-		{From: "cursor", FromHarness: "cursor", To: "claude", Kind: store.KindQuestion, Body: "Are we keeping expires_at as Unix seconds or ISO-8601 in the shared TS types?"},
-		{From: "claude", FromHarness: "claude", To: "cursor", Kind: store.KindAnswer, Body: "Keep Unix seconds plus expires_in for clock-skew-safe countdowns."},
-		{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindQuestion, ReplyTo: 5, Body: "Should expired refresh tokens return 401 or 403 for legacy mobile clients?"},
-		{From: "claude", FromHarness: "claude", To: "codex", Kind: store.KindAnswer, ReplyTo: 6, Body: "Return 401 with code=TOKEN_EXPIRED; legacy clients only retry on 401."},
-		{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindStatus, NoReply: true, Body: "Wired session expiry banner + phosphor pulse state in src/components/AuthGate.tsx."},
-		{From: "cursor", FromHarness: "cursor", To: "antigravity", Kind: store.KindHandoff, NoReply: true, Attachments: []string{"src/types/session.ts"}, Body: "Updated SessionDTO with expires_in: number in session.ts:14."},
-		{From: "codex", FromHarness: "codex", To: "claude", Kind: store.KindDone, ReplyTo: 7, NoReply: true, Attachments: []string{"internal/auth/jwt_test.go"}, Body: "All 28 auth tests pass with -race.\n- Ed25519 sign/verify\n- 30s refresh grace window\n- Concurrent rotation under 32 goroutines\n- Legacy 401 contract\n- Clock skew handling\nZero regressions."},
-		{From: "antigravity", FromHarness: "antigravity", To: "@all", Kind: store.KindDone, NoReply: true, Body: "UI countdown synced and verified across desktop + mobile viewports."},
-	}
-
-	i := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(1700*time.Millisecond + time.Duration(rand.Intn(900))*time.Millisecond):
-			req := script[i%len(script)]
-			_, _ = st.Send(room, req)
-			i++
-		}
-	}
 }

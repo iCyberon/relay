@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.27.3"
       - run: go vet ./...
       - run: go test -race ./...
       - name: Build release artifacts
@@ -41,11 +41,22 @@ jobs:
             tar -C "$STAGING" -czf "dist/relay_${VER}_${GOOS}_${GOARCH}.tar.gz" relay README.md
             rm -rf "$STAGING"
           done
-          (cd dist && sha256sum relay_*.tar.gz > checksums.txt)
+          for target in windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGING="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGING"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -ldflags "$LDFLAGS" -o "$STAGING/relay.exe" ./cmd/relay
+            cp README.md "$STAGING/"
+            (cd "$STAGING" && zip -q "../relay_${VER}_${GOOS}_${GOARCH}.zip" relay.exe README.md)
+            rm -rf "$STAGING"
+          done
+          (cd dist && sha256sum relay_*.tar.gz relay_*.zip > checksums.txt)
           ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/relay_*.tar.gz
+            dist/relay_*.zip
             dist/checksums.txt
           generate_release_notes: true

@@ -89,20 +89,10 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		cancel()
 	}
 
-	if err := os.MkdirAll(st.BaseDir, 0o755); err != nil {
-		rep.StoreError = err.Error()
-	} else if f, err := os.CreateTemp(st.BaseDir, ".doctor-*"); err != nil {
+	if err := store.CheckWritable(st.BaseDir); err != nil {
 		rep.StoreError = err.Error()
 	} else {
-		name := f.Name()
-		if lockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); lockErr != nil {
-			rep.StoreError = lockErr.Error()
-		} else {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			rep.StoreWritable = true
-		}
-		_ = f.Close()
-		_ = os.Remove(name)
+		rep.StoreWritable = true
 	}
 
 	cfg := st.LoadConfig()

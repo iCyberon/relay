@@ -45,7 +45,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-[release.yml](.github/workflows/release.yml) cross-compiles static (`CGO_ENABLED=0`) archives for `darwin/arm64`, `darwin/amd64`, `linux/arm64`, and `linux/amd64`, emits `checksums.txt`, and publishes a GitHub Release automatically. Run `make snapshot` to build the same artifacts locally into `dist/`.
+[release.yml](.github/workflows/release.yml) cross-compiles static (`CGO_ENABLED=0`) archives for `darwin/arm64`, `darwin/amd64`, `linux/arm64`, `linux/amd64` (`.tar.gz`), and `windows/amd64`, `windows/arm64` (`.zip`), emits `checksums.txt`, and publishes a GitHub Release automatically. Run `make snapshot` to build the same artifacts locally into `dist/`. Build headless binaries without the native GUI using `-tags nogui`.
 
 ## Supported Harnesses (Top 25)
 
@@ -76,6 +76,24 @@ git push origin v0.1.0
 | `continue` | Continue | `CNT` | `continue-dev` | `fg-mcp` | `~/.continue/skills/relay/SKILL.md` |
 | `junie` | JetBrains Junie | `JUN` | `jetbrains-junie` | `fg-mcp` | `~/.junie/skills/relay/SKILL.md` |
 | `vibe` | Mistral Vibe | `VIB` | `mistral-vibe`, `mistral` | `fg-mcp` | `~/.vibe/skills/relay/SKILL.md` |
+
+## Native Desktop GUI & Smart Launch
+
+Relay ships a pure-Go cross-platform native GPU GUI (`mygo/ui`) with zero WebView dependency on macOS, Linux, and Windows, supporting both **Window** (default) and **Menubar / Tray** modes switchable live from the tray menu or Settings.
+
+Bare `relay` chooses automatically:
+- Interactive terminal TTY → launches the **TUI** dashboard
+- Non-TTY / double-clicked `.app`, `.desktop`, or Explorer launch → launches the **GUI**
+
+Override explicitly anytime:
+
+```bash
+relay gui --demo                    # full native window with simulated multi-agent traffic
+relay --gui                         # force native GUI (uses saved window/menubar mode)
+relay --menubar --demo              # launch in menubar / system tray mode (alias: --tray)
+relay --window                      # force full window mode
+relay --tui                         # force terminal TUI
+```
 
 ## Try the Dithered TUI Dashboard
 

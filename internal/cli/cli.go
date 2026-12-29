@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/gui"
 	"github.com/icyberon/relay/internal/harness"
 	"github.com/icyberon/relay/internal/mcp"
 	"github.com/icyberon/relay/internal/memory"
@@ -37,7 +38,7 @@ const (
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return cmdWatch(nil, stdout, stderr)
+		return cmdAutoLaunch(nil, stdin, stdout, stderr)
 	}
 
 	sub := args[0]
@@ -46,6 +47,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch sub {
 	case "watch", "tui", "ui":
 		return cmdWatch(rest, stdout, stderr)
+	case "gui", "app":
+		return cmdGUI(rest, stdout, stderr)
 	case "join":
 		return cmdJoin(rest, stdout, stderr)
 	case "leave":
@@ -107,7 +110,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return ExitOK
 	default:
 		if strings.HasPrefix(sub, "-") {
-			return cmdWatch(args, stdout, stderr)
+			return cmdAutoLaunch(args, stdin, stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "relay: unknown command %q\n\n", sub)
 		printUsage(stderr)
@@ -141,51 +144,64 @@ func writeJSON(w io.Writer, v any) {
 	_ = enc.Encode(v)
 }
 
-func cmdWatch(args []string, stdout, stderr io.Writer) int {
-	fs := newFS("watch", stderr)
-	var cf commonFlags
-	var demo, startDash bool
-	var logStyle, notifyMode string
-	addCommonFlags(fs, &cf)
-	fs.BoolVar(&demo, "demo", false, "launch TUI with simulated multi-agent traffic in an isolated temp store")
-	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
-	fs.StringVar(&notifyMode, "notify", "auto", "attention alerts: auto|bell|osc9|desktop|off")
-	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
-	if err := fs.Parse(args); err != nil {
-		return ExitErr
-	}
-
-	var st *store.Store
-	var room store.RoomMeta
-	hasTarget := false
-
+func prepareWatchStore(cf commonFlags, demo bool, stderr io.Writer) (*store.Store, store.RoomMeta, bool, func(), bool) {
 	if demo {
 		demoDir, err := os.MkdirTemp("", "relay-demo-*")
 		if err != nil {
-			fmt.Fprintf(stderr, "relay watch: create demo store: %v\n", err)
-			return ExitErr
+			fmt.Fprintf(stderr, "relay: create demo store: %v\n", err)
+			return nil, store.RoomMeta{}, false, func() {}, false
 		}
-		defer os.RemoveAll(demoDir)
-		st = store.New(demoDir)
-		room = store.RoomMeta{ID: "room-demo-auth", Name: "auth-refactor", Dir: filepath.Join(demoDir, "repo"), CreatedAt: time.Now().UTC()}
-		hasTarget = true
-	} else {
-		st = store.New(cf.storeDir)
-		if cf.room != "" || cf.dir != "" {
-			r, err := store.ResolveRoom(cf.room, cf.dir)
-			if err != nil {
-				fmt.Fprintf(stderr, "relay watch: %v\n", err)
-				return ExitErr
-			}
-			room = r
-			hasTarget = true
-		} else if rooms, err := st.ListRooms(); err == nil && len(rooms) > 0 {
-			room = rooms[0].Meta
-		} else if r, err := store.ResolveRoom("", "."); err == nil {
-			room = r
-		}
+		st := store.New(demoDir)
+		room := store.RoomMeta{ID: "room-demo-auth", Name: "auth-refactor", Dir: filepath.Join(demoDir, "repo"), CreatedAt: time.Now().UTC()}
+		return st, room, true, func() { _ = os.RemoveAll(demoDir) }, true
 	}
 
+	st := store.New(cf.storeDir)
+	var room store.RoomMeta
+	hasTarget := false
+	if cf.room != "" || cf.dir != "" {
+		r, err := store.ResolveRoom(cf.room, cf.dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "relay: %v\n", err)
+			return nil, store.RoomMeta{}, false, func() {}, false
+		}
+		room = r
+		hasTarget = true
+	} else if rooms, err := st.ListRooms(); err == nil && len(rooms) > 0 {
+		room = rooms[0].Meta
+	} else if r, err := store.ResolveRoom("", "."); err == nil {
+		room = r
+	}
+	return st, room, hasTarget, func() {}, true
+}
+
+func runGUI(cf commonFlags, demo, startDash bool, guiMode string, stderr io.Writer) int {
+	st, room, hasTarget, cleanup, ok := prepareWatchStore(cf, demo, stderr)
+	if !ok {
+		return ExitErr
+	}
+	defer cleanup()
+	if err := gui.Run(gui.Config{
+		Store:          st,
+		StoreDir:       cf.storeDir,
+		InitialRoom:    room,
+		DemoMode:       demo,
+		HasTarget:      hasTarget,
+		StartDashboard: startDash,
+		Mode:           guiMode,
+	}); err != nil {
+		fmt.Fprintf(stderr, "relay gui: %v\n", err)
+		return ExitErr
+	}
+	return ExitOK
+}
+
+func runTUI(cf commonFlags, demo, startDash bool, logStyle, notifyMode string, stderr io.Writer) int {
+	st, room, hasTarget, cleanup, ok := prepareWatchStore(cf, demo, stderr)
+	if !ok {
+		return ExitErr
+	}
+	defer cleanup()
 	if err := tui.Run(tui.Config{
 		Store:          st,
 		StoreDir:       cf.storeDir,
@@ -200,6 +216,92 @@ func cmdWatch(args []string, stdout, stderr io.Writer) int {
 		return ExitErr
 	}
 	return ExitOK
+}
+
+func cmdAutoLaunch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := newFS("watch", stderr)
+	var cf commonFlags
+	var demo, startDash bool
+	var forceGUI, forceTUI, forceMenubar, forceWindow bool
+	var logStyle, notifyMode string
+	addCommonFlags(fs, &cf)
+	fs.BoolVar(&demo, "demo", false, "launch with simulated multi-agent traffic in an isolated temp store")
+	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
+	fs.StringVar(&notifyMode, "notify", "auto", "attention alerts: auto|bell|osc9|desktop|off")
+	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
+	fs.BoolVar(&forceGUI, "gui", false, "force native GUI mode")
+	fs.BoolVar(&forceTUI, "tui", false, "force terminal TUI mode")
+	fs.BoolVar(&forceMenubar, "menubar", false, "launch GUI in menubar/tray mode")
+	fs.BoolVar(&forceMenubar, "tray", false, "alias for --menubar")
+	fs.BoolVar(&forceWindow, "window", false, "launch GUI in full window mode")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+
+	st := store.New(cf.storeDir)
+	exe, _ := os.Executable()
+	useGUI, guiMode := resolveLaunchTarget(stdin, stdout, exe, st.LoadConfig().GUI, forceGUI, forceTUI, forceMenubar, forceWindow)
+	if useGUI {
+		return runGUI(cf, demo, startDash, guiMode, stderr)
+	}
+	return runTUI(cf, demo, startDash, logStyle, notifyMode, stderr)
+}
+
+func cmdGUI(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("gui", stderr)
+	var cf commonFlags
+	var demo, startDash bool
+	var forceMenubar, forceWindow bool
+	addCommonFlags(fs, &cf)
+	fs.BoolVar(&demo, "demo", false, "launch GUI with simulated multi-agent traffic in an isolated temp store")
+	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
+	fs.BoolVar(&forceMenubar, "menubar", false, "start in menubar/tray mode")
+	fs.BoolVar(&forceMenubar, "tray", false, "alias for --menubar")
+	fs.BoolVar(&forceWindow, "window", false, "start in full window mode")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+
+	st := store.New(cf.storeDir)
+	guiMode := store.NormalizeGUIMode(st.LoadConfig().GUI.Mode)
+	if forceMenubar {
+		guiMode = "menubar"
+	} else if forceWindow {
+		guiMode = "window"
+	}
+	return runGUI(cf, demo, startDash, guiMode, stderr)
+}
+
+func cmdWatch(args []string, stdout, stderr io.Writer) int {
+	fs := newFS("watch", stderr)
+	var cf commonFlags
+	var demo, startDash bool
+	var forceGUI, forceMenubar, forceWindow bool
+	var logStyle, notifyMode string
+	addCommonFlags(fs, &cf)
+	fs.BoolVar(&demo, "demo", false, "launch TUI with simulated multi-agent traffic in an isolated temp store")
+	fs.StringVar(&logStyle, "style", "split", "signal log style: split|grouped")
+	fs.StringVar(&notifyMode, "notify", "auto", "attention alerts: auto|bell|osc9|desktop|off")
+	fs.BoolVar(&startDash, "dashboard", false, "start in multi-room dashboard view")
+	fs.BoolVar(&forceGUI, "gui", false, "force native GUI mode")
+	fs.BoolVar(&forceMenubar, "menubar", false, "launch GUI in menubar/tray mode")
+	fs.BoolVar(&forceMenubar, "tray", false, "alias for --menubar")
+	fs.BoolVar(&forceWindow, "window", false, "launch GUI in full window mode")
+	if err := fs.Parse(args); err != nil {
+		return ExitErr
+	}
+
+	if forceGUI || forceMenubar || forceWindow {
+		st := store.New(cf.storeDir)
+		guiMode := store.NormalizeGUIMode(st.LoadConfig().GUI.Mode)
+		if forceMenubar {
+			guiMode = "menubar"
+		} else if forceWindow {
+			guiMode = "window"
+		}
+		return runGUI(cf, demo, startDash, guiMode, stderr)
+	}
+	return runTUI(cf, demo, startDash, logStyle, notifyMode, stderr)
 }
 
 func cmdJoin(args []string, stdout, stderr io.Writer) int {
@@ -1368,6 +1470,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   relay [watch] [--demo] [--dashboard] [--style split|grouped] [--notify auto|bell|osc9|desktop|off]
+  relay gui [--window|--menubar|--tray] [--demo] [--dashboard]
+                                                        Launch native GPU GUI (auto-selected when no TTY)
   relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster, pins, claims & cursor
   relay leave --as <id>                                 Leave a room (auto-releases claims)
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)
@@ -1402,6 +1506,8 @@ Common flags:
   --room <slug>   Explicit room slug (cross-repo coordination)
   --dir <path>    Resolve room from directory / git root (default: cwd)
   --store <path>  Override store path (default: $RELAY_STORE or /tmp/relay)
+  --gui           Force native GPU GUI (also --window, --menubar / --tray)
+  --tui           Force terminal TUI
   --json          Structured JSON output
 `)
 }

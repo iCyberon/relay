@@ -470,6 +470,14 @@ func (s *Store) Send(room RoomMeta, req SendRequest) (Event, error) {
 			hName = harness.Normalize(req.FromHarness)
 		}
 		if !exists {
+			var model, role, rexBlock string
+			if from != "human" {
+				var prevHarness string
+				prevHarness, model, role, rexBlock = lastJoinInfoLocked(roomPath, from)
+				if hName == "" && prevHarness != "" && prevHarness != "agent" {
+					hName = prevHarness
+				}
+			}
 			if hName == "" {
 				if from == "human" {
 					hName = "human"
@@ -480,15 +488,34 @@ func (s *Store) Send(room RoomMeta, req SendRequest) (Event, error) {
 			p = Peer{
 				ID:       from,
 				Harness:  hName,
+				Model:    model,
+				Role:     role,
 				Dir:      meta.Dir,
 				Status:   StatusActive,
 				JoinedAt: now,
 				LastSeen: now,
 				LastSeq:  st.LastSeq,
+				RexBlock: rexBlock,
 			}
 		} else {
 			if hName == "" {
 				hName = p.Harness
+			}
+			if (hName == "" || hName == "agent") && from != "human" {
+				prevHarness, model, role, rexBlock := lastJoinInfoLocked(roomPath, from)
+				if prevHarness != "" && prevHarness != "agent" {
+					hName = prevHarness
+					p.Harness = prevHarness
+				}
+				if p.Model == "" && model != "" {
+					p.Model = model
+				}
+				if p.Role == "" && role != "" {
+					p.Role = role
+				}
+				if p.RexBlock == "" && rexBlock != "" {
+					p.RexBlock = rexBlock
+				}
 			}
 			p.LastSeen = now
 			p.PingSentAt = time.Time{}
@@ -634,6 +661,38 @@ func (s *Store) Inbox(room RoomMeta, opts InboxOptions) ([]Event, int64, error) 
 	return matched, nextSeq, err
 }
 
+const openQuestionAge = 24 * time.Hour
+
+// OpenQuestions returns the questions put to the human in the last day that
+// the human has not answered, oldest first.
+func OpenQuestions(evs []Event, now time.Time) []Event {
+	answered := make(map[int64]bool)
+	spokenTo := make(map[string]bool)
+	var open []Event
+	for i := len(evs) - 1; i >= 0; i-- {
+		e := evs[i]
+		if now.Sub(e.Timestamp) > openQuestionAge {
+			break
+		}
+		if e.Type != EventTypeMsg {
+			continue
+		}
+		if e.From == "human" {
+			if e.ReplyTo != 0 {
+				answered[e.ReplyTo] = true
+			} else {
+				spokenTo[strings.TrimPrefix(e.To, "@")] = true
+			}
+			continue
+		}
+		if e.Kind == KindQuestion && strings.TrimPrefix(e.To, "@") == "human" && !answered[e.Seq] && !spokenTo[e.From] {
+			open = append(open, e)
+		}
+	}
+	slices.Reverse(open)
+	return open
+}
+
 func (s *Store) ListRooms() ([]RoomSummary, error) {
 	roomsRoot := filepath.Join(s.BaseDir, "rooms")
 	entries, err := os.ReadDir(roomsRoot)
@@ -679,12 +738,17 @@ func (s *Store) ListRooms() ([]RoomSummary, error) {
 				}
 			}
 
-			var lastEv *Event
+			var lastEv, lastMsg *Event
 			var recentTS []time.Time
+			var open []Event
 			if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0); err == nil && len(evs) > 0 {
 				tail := evs
 				if len(tail) > 40 {
-					tail = tail[len(tail)-40:]
+					start := len(tail) - 40
+					for start > 0 && len(tail)-start < 400 && now.Sub(tail[start-1].Timestamp) < time.Hour {
+						start--
+					}
+					tail = tail[start:]
 				}
 				evCopy := tail[len(tail)-1]
 				lastEv = &evCopy
@@ -698,6 +762,14 @@ func (s *Store) ListRooms() ([]RoomSummary, error) {
 				for _, e := range tail {
 					recentTS = append(recentTS, e.Timestamp)
 				}
+				open = OpenQuestions(evs, now)
+				for i := len(evs) - 1; i >= 0; i-- {
+					if evs[i].Type == EventTypeMsg {
+						msg := evs[i]
+						lastMsg = &msg
+						break
+					}
+				}
 			}
 
 			sum = RoomSummary{
@@ -707,8 +779,10 @@ func (s *Store) ListRooms() ([]RoomSummary, error) {
 				LastActivity:     lastAct,
 				Peers:            peerList,
 				LastEvent:        lastEv,
+				LastMessage:      lastMsg,
 				NeedsAttention:   needsAttn,
 				RecentTimestamps: recentTS,
+				OpenQuestions:    open,
 			}
 			return nil
 		})
@@ -902,26 +976,43 @@ func (s *Store) Pong(room RoomMeta, peerID, note string) (Event, error) {
 	return out, err
 }
 
-func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState, peerID string, now time.Time) (Peer, error) {
-	harnessName := "agent"
-	model := ""
-	role := ""
-	rexBlock := ""
-	if evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0); err == nil {
-		for i := len(evs) - 1; i >= 0; i-- {
-			e := evs[i]
-			if e.Type == EventTypePeerJoined && e.From == peerID {
-				if e.FromHarness != "" {
-					harnessName = e.FromHarness
-				} else if h := e.Meta["harness"]; h != "" {
-					harnessName = h
-				}
-				model = e.Meta["model"]
-				role = e.Meta["role"]
-				rexBlock = e.Meta["rex_block"]
-				break
-			}
+func lastJoinInfoLocked(roomPath, peerID string) (harnessName, model, role, rexBlock string) {
+	evs, err := readEventsFile(filepath.Join(roomPath, eventsFile), 0)
+	if err != nil {
+		return "", "", "", ""
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		e := evs[i]
+		if e.Type != EventTypePeerJoined || e.From != peerID {
+			continue
 		}
+		h := e.FromHarness
+		if h == "" {
+			h = e.Meta["harness"]
+		}
+		if model == "" && e.Meta["model"] != "" {
+			model = e.Meta["model"]
+		}
+		if role == "" && e.Meta["role"] != "" {
+			role = e.Meta["role"]
+		}
+		if rexBlock == "" && e.Meta["rex_block"] != "" {
+			rexBlock = e.Meta["rex_block"]
+		}
+		if harnessName == "" && h != "" && h != "agent" {
+			harnessName = h
+		}
+		if harnessName != "" && model != "" && role != "" && rexBlock != "" {
+			break
+		}
+	}
+	return harnessName, model, role, rexBlock
+}
+
+func (s *Store) restorePeerLocked(roomPath string, meta RoomMeta, st *roomState, peerID string, now time.Time) (Peer, error) {
+	harnessName, model, role, rexBlock := lastJoinInfoLocked(roomPath, peerID)
+	if harnessName == "" {
+		harnessName = "agent"
 	}
 
 	p := Peer{

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -16,6 +17,9 @@ var nonSlugRE = regexp.MustCompile(`[^a-z0-9_-]+`)
 func DefaultStoreDir() string {
 	if v := strings.TrimSpace(os.Getenv("RELAY_STORE")); v != "" {
 		return v
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.TempDir(), "relay")
 	}
 	return filepath.Join("/tmp", "relay")
 }

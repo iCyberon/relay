@@ -85,8 +85,10 @@ type RoomSummary struct {
 	LastActivity     time.Time   `json:"last_activity"`
 	Peers            []Peer      `json:"peers,omitempty"`
 	LastEvent        *Event      `json:"last_event,omitempty"`
+	LastMessage      *Event      `json:"last_message,omitempty"`
 	NeedsAttention   bool        `json:"needs_attention,omitempty"`
 	RecentTimestamps []time.Time `json:"recent_timestamps,omitempty"`
+	OpenQuestions    []Event     `json:"open_questions,omitempty"`
 }
 
 type JoinRequest struct {
@@ -146,6 +148,27 @@ type MemoryConfig struct {
 	MaxDigestBytes  int    `json:"max_digest_bytes,omitempty"`
 }
 
+type GUIConfig struct {
+	Mode          string `json:"mode,omitempty"`
+	LaunchDefault string `json:"launch_default,omitempty"`
+}
+
+func NormalizeGUIMode(mode string) string {
+	if mode == "menubar" || mode == "tray" {
+		return "menubar"
+	}
+	return "window"
+}
+
+func NormalizeLaunchDefault(v string) string {
+	switch v {
+	case "tui", "gui":
+		return v
+	default:
+		return "auto"
+	}
+}
+
 type StoreConfig struct {
 	AutoClean       bool         `json:"auto_clean"`
 	CleanOlderThan  string       `json:"clean_older_than"`
@@ -153,6 +176,7 @@ type StoreConfig struct {
 	LastAutoClean   time.Time    `json:"last_auto_clean,omitempty"`
 	Minamo          MinamoConfig `json:"minamo,omitempty"`
 	Memory          MemoryConfig `json:"memory,omitempty"`
+	GUI             GUIConfig    `json:"gui,omitempty"`
 }
 
 type CleanOptions struct {

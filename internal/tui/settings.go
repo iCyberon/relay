@@ -57,6 +57,8 @@ var settingItems = []settingItem{
 	{ID: "clean.older_than", Section: "CLEANUP", Label: "Stale threshold", Hint: "3d | 7d | 14d | 30d"},
 	{ID: "ui.log_style", Section: "DISPLAY", Label: "Signal log layout", Hint: "split | grouped (session)"},
 	{ID: "ui.notify", Section: "DISPLAY", Label: "Attention alerts", Hint: "auto | bell | osc9 | desktop | off"},
+	{ID: "gui.mode", Section: "GUI", Label: "GUI mode", Hint: "window | menubar"},
+	{ID: "gui.launch", Section: "GUI", Label: "Default launch", Hint: "auto | tui | gui"},
 }
 
 var (
@@ -65,6 +67,8 @@ var (
 	memoryWriteTarget = []string{memory.WriteRelayMD, memory.WriteFolder, memory.WriteCommand, memory.WriteNone}
 	cleanWindows      = []string{"3d", "7d", "14d", "30d"}
 	notifyModeList    = []string{"auto", "bell", "osc9", "desktop", "off"}
+	guiModeList       = []string{"window", "menubar"}
+	guiLaunchList     = []string{"auto", "tui", "gui"}
 )
 
 func settingIndexByID(id string) int {
@@ -199,6 +203,10 @@ func (m Model) settingDisplayValue(id string) string {
 			return "auto"
 		}
 		return m.notifyMode
+	case "gui.mode":
+		return store.NormalizeGUIMode(cfg.GUI.Mode)
+	case "gui.launch":
+		return store.NormalizeLaunchDefault(cfg.GUI.LaunchDefault)
 	default:
 		return ""
 	}
@@ -284,6 +292,12 @@ func (m *Model) applySettingAdjust(item settingItem, dir int) tea.Cmd {
 		m.statusMsg = "alerts: " + m.notifyMode
 		m.statusErr = false
 		m.syncRexResume()
+	case "gui.mode":
+		cfg.GUI.Mode = cycleValue(guiModeList, store.NormalizeGUIMode(cfg.GUI.Mode), dir)
+		m.saveSettingsConfig(cfg, "gui mode: "+cfg.GUI.Mode)
+	case "gui.launch":
+		cfg.GUI.LaunchDefault = cycleValue(guiLaunchList, store.NormalizeLaunchDefault(cfg.GUI.LaunchDefault), dir)
+		m.saveSettingsConfig(cfg, "default launch: "+cfg.GUI.LaunchDefault)
 	}
 	return nil
 }

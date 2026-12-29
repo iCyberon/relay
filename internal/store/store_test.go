@@ -491,3 +491,99 @@ func TestPeerRexBlockPreserved(t *testing.T) {
 		t.Fatalf("expected rex block preserved on restore, got %+v err=%v", peers, err)
 	}
 }
+
+func TestSendRestoresHarnessAfterPruneAndOverridesAgentFallback(t *testing.T) {
+	st := New(t.TempDir())
+	room := RoomMeta{ID: "room-harness", Name: "harness"}
+	_, err := st.Join(room, JoinRequest{
+		Name:     "worker",
+		Harness:  "codex",
+		Model:    "gpt-5-codex",
+		Role:     "tests",
+		RexBlock: "block:codex-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.Leave(room, "worker"); err != nil {
+		t.Fatal(err)
+	}
+
+	ev, err := st.Send(room, SendRequest{From: "worker", To: "@all", Body: "after prune"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.FromHarness != "codex" {
+		t.Fatalf("expected event harness codex, got %q", ev.FromHarness)
+	}
+	peers, _, err := st.Who(room)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("expected 1 peer, got %+v err=%v", peers, err)
+	}
+	p := peers[0]
+	if p.Harness != "codex" || p.Model != "gpt-5-codex" || p.Role != "tests" || p.RexBlock != "block:codex-1" {
+		t.Fatalf("expected restored codex metadata, got %+v", p)
+	}
+
+	// Simulate an existing peer entry stored with generic "agent" harness.
+	roomPath := st.RoomPath(room.ID)
+	err = withRoomLock(roomPath, func() error {
+		pm := st.readPeersLocked(roomPath)
+		w := pm["worker"]
+		w.Harness = "agent"
+		w.Model = ""
+		w.Role = ""
+		w.RexBlock = ""
+		pm["worker"] = w
+		return st.writePeersLocked(roomPath, pm)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ev2, err := st.Send(room, SendRequest{From: "worker", To: "@all", Body: "upgrade from agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev2.FromHarness != "codex" {
+		t.Fatalf("expected event harness upgraded to codex, got %q", ev2.FromHarness)
+	}
+	peers, _, err = st.Who(room)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("expected 1 peer, got %+v err=%v", peers, err)
+	}
+	if peers[0].Harness != "codex" || peers[0].Model != "gpt-5-codex" || peers[0].Role != "tests" || peers[0].RexBlock != "block:codex-1" {
+		t.Fatalf("expected stored agent peer upgraded to codex metadata, got %+v", peers[0])
+	}
+}
+
+func TestOpenQuestions(t *testing.T) {
+	now := time.Now()
+	ev := func(seq int64, from, to, kind string, replyTo int64, age time.Duration) Event {
+		return Event{Seq: seq, Type: EventTypeMsg, From: from, To: to, Kind: kind, ReplyTo: replyTo, Timestamp: now.Add(-age)}
+	}
+	evs := []Event{
+		ev(1, "claude", "human", KindQuestion, 0, 30*time.Hour),
+		ev(2, "codex", "@human", KindQuestion, 0, 3*time.Hour),
+		ev(3, "pi", "human", KindQuestion, 0, 2*time.Hour),
+		ev(4, "claude", "codex", KindQuestion, 0, 2*time.Hour),
+		ev(5, "human", "codex", KindAnswer, 2, time.Hour),
+		ev(6, "cursor", "human", KindQuestion, 0, time.Minute),
+		ev(7, "human", "@all", KindAnswer, 6, time.Second),
+	}
+	got := OpenQuestions(evs, now)
+	if len(got) != 1 || got[0].Seq != 3 {
+		t.Fatalf("expected only #3 to be open, got %+v", got)
+	}
+
+	// Answering one of an agent's questions leaves its other one open.
+	two := []Event{
+		ev(1, "claude", "human", KindQuestion, 0, time.Hour),
+		ev(2, "claude", "human", KindQuestion, 0, time.Hour),
+		ev(3, "human", "claude", KindAnswer, 1, time.Minute),
+	}
+	if got := OpenQuestions(two, now); len(got) != 1 || got[0].Seq != 2 {
+		t.Fatalf("expected #2 to stay open, got %+v", got)
+	}
+}

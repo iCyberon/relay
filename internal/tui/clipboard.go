@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/base64"
 	"os/exec"
+	"runtime"
 	"strings"
 )
 
@@ -13,6 +14,9 @@ func CopyToClipboard(text string) (string, error) {
 		{"pbcopy"},
 		{"wl-copy"},
 		{"xclip", "-selection", "clipboard"},
+	}
+	if runtime.GOOS == "windows" {
+		candidates = [][]string{{"clip"}}
 	}
 	var lastErr error
 	for _, cmdArgs := range candidates {
