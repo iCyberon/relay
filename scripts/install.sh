@@ -5,6 +5,7 @@ REPO="${RELAY_REPO:-icyberon/relay}"
 INSTALL_DIR="${RELAY_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${RELAY_VERSION:-latest}"
 SKIP_SKILLS="${RELAY_SKIP_SKILLS:-0}"
+SKIP_DESKTOP="${RELAY_SKIP_DESKTOP:-0}"
 
 detect_os() {
   case "$(uname -s)" in
@@ -76,6 +77,11 @@ echo "Installed relay ${TAG} to ${INSTALL_DIR}/relay"
 if [ "$SKIP_SKILLS" != "1" ]; then
   echo "Installing SKILL.md for detected harnesses..."
   "${INSTALL_DIR}/relay" skills install --target detected
+fi
+
+if [ "$SKIP_DESKTOP" != "1" ]; then
+  echo "Setting up desktop app launcher..."
+  "${INSTALL_DIR}/relay" desktop install || echo "Note: skipped desktop launcher setup (run 'relay desktop install' later)."
 fi
 
 case ":${PATH}:" in

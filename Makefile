@@ -10,7 +10,7 @@ LDFLAGS := -s -w \
   -X github.com/icyberon/relay/internal/buildinfo.Date=$(DATE) \
   -X github.com/icyberon/relay/internal/buildinfo.Repo=$(REPO)
 
-.PHONY: build test install snapshot
+.PHONY: build test install install-app snapshot
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o bin/relay ./cmd/relay
@@ -23,6 +23,10 @@ install: build
 	mkdir -p $(PREFIX)
 	install -m 0755 bin/relay $(PREFIX)/relay
 	$(PREFIX)/relay skills update --include-detected
+	$(PREFIX)/relay desktop install
+
+install-app: build
+	bin/relay desktop install
 
 snapshot:
 	rm -rf dist && mkdir -p dist

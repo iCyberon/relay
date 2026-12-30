@@ -269,6 +269,9 @@ func TestSettingsSave(t *testing.T) {
 	app.showSettings()
 	settle(tt)
 	wantTexts(t, tt, "settings", "General", "Shared notes", "Menu bar")
+	if !tt.HasText("Applications folder") && !tt.HasText("Application launcher") && !tt.HasText("Start Menu shortcut") {
+		t.Fatalf("missing desktop launcher row in settings; texts=%q", tt.Texts())
+	}
 	if err := tt.Click("Menu bar"); err != nil {
 		t.Fatal(err)
 	}

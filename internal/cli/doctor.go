@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/desktop"
 	"github.com/icyberon/relay/internal/harness"
 	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
@@ -48,6 +49,9 @@ type doctorReport struct {
 	MemoryMode        string `json:"memory_mode,omitempty"`
 	MemoryWriteTarget string `json:"memory_write_target,omitempty"`
 	MemorySources     int    `json:"memory_sources"`
+	DesktopInstalled  bool   `json:"desktop_installed"`
+	DesktopUpToDate   bool   `json:"desktop_up_to_date"`
+	DesktopPath       string `json:"desktop_path,omitempty"`
 	LatestVersion     string `json:"latest_version,omitempty"`
 	UpdateAvailable bool   `json:"update_available,omitempty"`
 	UpdateError     string `json:"update_error,omitempty"`
@@ -140,6 +144,11 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	desk := desktop.Status(desktop.Options{})
+	rep.DesktopInstalled = desk.Installed
+	rep.DesktopUpToDate = desk.UpToDate
+	rep.DesktopPath = desk.Path
+
 	if checkUpdate {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -190,8 +199,22 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  minamo:     not configured\n")
 	}
 	fmt.Fprintf(stdout, "  memory:     mode=%s write=%s onboarded=%v sources=%d\n", rep.MemoryMode, rep.MemoryWriteTarget, rep.MemoryOnboarded, rep.MemorySources)
+	if rep.DesktopInstalled {
+		state := "outdated"
+		if rep.DesktopUpToDate {
+			state = "up-to-date"
+		}
+		fmt.Fprintf(stdout, "  desktop:    %s (%s)\n", state, rep.DesktopPath)
+	} else {
+		fmt.Fprintf(stdout, "  desktop:    not installed\n")
+	}
 	if rep.SkillsOutdated > 0 {
 		fmt.Fprintf(stdout, "  hint:       run 'relay skills update' to refresh %d outdated skill(s)\n", rep.SkillsOutdated)
+	}
+	if !rep.DesktopInstalled {
+		fmt.Fprintf(stdout, "  hint:       run 'relay desktop install' to add Relay to your app launcher\n")
+	} else if !rep.DesktopUpToDate {
+		fmt.Fprintf(stdout, "  hint:       run 'relay desktop install' to refresh the outdated desktop launcher\n")
 	}
 	if rep.StaleRooms >= 3 && !rep.AutoClean {
 		fmt.Fprintf(stdout, "  hint:       run 'relay clean' to remove %d stale idle room(s)\n", rep.StaleRooms)

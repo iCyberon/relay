@@ -142,6 +142,7 @@ func (a *relayApp) shortcuts(c *ui.Context) {
 
 func (a *relayApp) showSettings() {
 	a.tab = tabSettings
+	a.refreshDesktopStatus()
 }
 
 func (a *relayApp) renderSidebar(c *ui.Context) {

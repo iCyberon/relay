@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
+	"github.com/icyberon/relay/internal/desktop"
 	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/rex"
@@ -135,9 +136,11 @@ type relayApp struct {
 	setCleanWindow  string
 	settingsSeen    [5]string
 
-	statusMsg   string
-	statusErr   bool
-	statusUntil time.Time
+	statusMsg     string
+	statusErr     bool
+	statusUntil   time.Time
+	desktopStatus desktop.StatusInfo
+	desktopBusy   bool
 }
 
 func newRelayApp(cfg Config) *relayApp {
@@ -168,6 +171,7 @@ func newRelayApp(cfg Config) *relayApp {
 		harnessSeen:    make(map[string]string),
 		harnessScanned: make(map[string]bool),
 		setCleanWindow: "7d",
+		desktopStatus:  desktop.Status(desktop.Options{}),
 	}
 	if cfg.StartDashboard || (!cfg.HasTarget && cfg.InitialRoom.ID == "") {
 		a.tab = tabDashboard
@@ -685,6 +689,45 @@ func (a *relayApp) runCleanStale() {
 	}
 	a.setStatus(fmt.Sprintf("cleaned %d idle room(s), kept %d", len(res.Removed), res.Kept), false)
 	a.refresh(true)
+}
+
+func (a *relayApp) refreshDesktopStatus() {
+	a.desktopStatus = desktop.Status(desktop.Options{})
+}
+
+func (a *relayApp) runDesktopAction(install bool) {
+	if a.desktopBusy {
+		return
+	}
+	a.desktopBusy = true
+	go func() {
+		var (
+			res desktop.Result
+			err error
+		)
+		if install {
+			res, err = desktop.Install(desktop.Options{})
+		} else {
+			res, err = desktop.Uninstall(desktop.Options{})
+		}
+		st := desktop.Status(desktop.Options{})
+		a.updateUI(func() {
+			a.desktopBusy = false
+			a.desktopStatus = st
+			if err != nil {
+				a.setStatus("launcher: "+err.Error(), true)
+				return
+			}
+			msg := res.Action
+			if res.Path != "" {
+				msg += " " + shortDir(res.Path)
+			}
+			if res.Note != "" {
+				msg += " (" + res.Note + ")"
+			}
+			a.setStatus(msg, false)
+		})
+	}()
 }
 
 func (a *relayApp) copyText(c *ui.Context, text, label string) {

@@ -86,5 +86,21 @@ func TestResolveLaunchTarget(t *testing.T) {
 		if isMacAppBundle("/opt/homebrew/bin/relay") {
 			t.Fatal("did not expect plain binary detected as .app bundle")
 		}
+		// Clicking Relay.app must still launch the GUI even if LaunchDefault is set to "tui".
+		gotGUI, gotMode := resolveLaunchTarget(nonTTY, nonTTY, "/Applications/Relay.app/Contents/MacOS/relay", store.GUIConfig{LaunchDefault: "tui"}, false, false, false, false)
+		if !gotGUI || gotMode != "window" {
+			t.Fatalf("macOS .app with tui default got (%v, %q), want (true, %q)", gotGUI, gotMode, "window")
+		}
+	}
+}
+
+func TestStripSystemLaunchArgs(t *testing.T) {
+	in := []string{"-psn_0_123456", "--window", "-psn_0_999"}
+	got := stripSystemLaunchArgs(in)
+	if len(got) != 1 || got[0] != "--window" {
+		t.Fatalf("stripSystemLaunchArgs(%v) = %v, want [--window]", in, got)
+	}
+	if out := stripSystemLaunchArgs(nil); len(out) != 0 {
+		t.Fatalf("stripSystemLaunchArgs(nil) = %v, want empty", out)
 	}
 }

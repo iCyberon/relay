@@ -37,6 +37,7 @@ const (
 )
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	args = stripSystemLaunchArgs(args)
 	if len(args) == 0 {
 		return cmdAutoLaunch(nil, stdin, stdout, stderr)
 	}
@@ -48,7 +49,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "watch", "tui", "ui":
 		return cmdWatch(rest, stdout, stderr)
 	case "gui", "app":
+		if len(rest) > 0 {
+			switch rest[0] {
+			case "install", "uninstall", "remove", "status":
+				return cmdDesktop(rest, stdout, stderr)
+			}
+		}
 		return cmdGUI(rest, stdout, stderr)
+	case "desktop":
+		return cmdDesktop(rest, stdout, stderr)
+	case "install-app":
+		return cmdDesktopInstall(rest, stdout, stderr)
 	case "join":
 		return cmdJoin(rest, stdout, stderr)
 	case "leave":
@@ -1298,13 +1309,14 @@ func cmdSkillsUpdate(args []string, stdout, stderr io.Writer) int {
 
 func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 	fs := newFS("update", stderr)
-	var checkOnly, force, skipChecksum, noSkills, asJSON bool
+	var checkOnly, force, skipChecksum, noSkills, noDesktop, asJSON bool
 	var repo string
 	fs.BoolVar(&checkOnly, "check", false, "check for updates without installing")
 	fs.BoolVar(&force, "force", false, "reinstall even if already on the latest version")
 	fs.StringVar(&repo, "repo", "", "override GitHub repository (owner/repo)")
 	fs.BoolVar(&skipChecksum, "skip-checksum", false, "skip SHA-256 verification against checksums.txt")
 	fs.BoolVar(&noSkills, "no-skills", false, "do not refresh installed skills after updating")
+	fs.BoolVar(&noDesktop, "no-desktop", false, "do not refresh installed desktop launcher after updating")
 	fs.BoolVar(&asJSON, "json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return ExitErr
@@ -1350,6 +1362,17 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var desktopOut string
+	if res.Updated && !noDesktop && res.TargetPath != "" {
+		cmd := exec.CommandContext(ctx, res.TargetPath, "desktop", "install", "--if-installed")
+		if b, err := cmd.CombinedOutput(); err == nil {
+			s := strings.TrimSpace(string(b))
+			if s != "" && !strings.HasPrefix(s, "skipped") {
+				desktopOut = s
+			}
+		}
+	}
+
 	if asJSON {
 		writeJSON(stdout, res)
 		return ExitOK
@@ -1363,6 +1386,10 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 	if skillsOut != "" {
 		fmt.Fprintln(stdout, "refreshed skills:")
 		fmt.Fprintln(stdout, skillsOut)
+	}
+	if desktopOut != "" {
+		fmt.Fprintln(stdout, "refreshed desktop launcher:")
+		fmt.Fprintln(stdout, desktopOut)
 	}
 	return ExitOK
 }
@@ -1472,6 +1499,8 @@ Usage:
   relay [watch] [--demo] [--dashboard] [--style split|grouped] [--notify auto|bell|osc9|desktop|off]
   relay gui [--window|--menubar|--tray] [--demo] [--dashboard]
                                                         Launch native GPU GUI (auto-selected when no TTY)
+  relay desktop [status|install|uninstall]              Install, inspect, or remove OS app launcher & icon
+  relay install-app                                     Alias for 'relay desktop install'
   relay join --name <id> --harness <h> [--model <m>]    Join a room and print roster, pins, claims & cursor
   relay leave --as <id>                                 Leave a room (auto-releases claims)
   relay send <target|@all> <message...> --from <id>     Send a message (--kind, --no-reply, --reply-to, --attach)

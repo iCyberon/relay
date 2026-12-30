@@ -3,11 +3,13 @@
 package gui
 
 import (
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/icyberon/relay/internal/buildinfo"
+	"github.com/icyberon/relay/internal/desktop"
 	"github.com/icyberon/relay/internal/memory"
 	"github.com/icyberon/relay/internal/minamo"
 	"github.com/icyberon/relay/internal/store"
@@ -124,7 +126,58 @@ func (a *relayApp) settingsGeneral(c *ui.Context) {
 				a.runCleanStale()
 			}
 		})
+		label, hint := desktopSettingText(a.desktopStatus, a.desktopBusy)
+		row(label, hint, func() {
+			if a.desktopStatus.Installed {
+				btnLabel := "Update"
+				if a.desktopStatus.UpToDate {
+					btnLabel = "Reinstall"
+				}
+				if pill(c, "desktop-install", nil, btnLabel, pillRaised).Disabled(a.desktopBusy).Clicked() {
+					a.runDesktopAction(true)
+				}
+				if pill(c, "desktop-remove", nil, "Remove", pillQuiet).Disabled(a.desktopBusy).Clicked() {
+					a.runDesktopAction(false)
+				}
+			} else {
+				if pill(c, "desktop-install", nil, "Install", pillRaised).Disabled(a.desktopBusy).Clicked() {
+					a.runDesktopAction(true)
+				}
+			}
+		})
 	})
+}
+
+func desktopSettingText(st desktop.StatusInfo, busy bool) (label, hint string) {
+	switch runtime.GOOS {
+	case "darwin":
+		label = "Applications folder"
+	case "windows":
+		label = "Start Menu shortcut"
+	default:
+		label = "Application launcher"
+	}
+	if busy {
+		return label, "Updating launcher…"
+	}
+	if !st.Installed {
+		switch runtime.GOOS {
+		case "darwin":
+			return label, "Add Relay.app to /Applications so Spotlight, Raycast, and Finder can launch it."
+		case "windows":
+			return label, "Add a Relay shortcut with icon to your Start Menu."
+		default:
+			return label, "Add a desktop entry and icon to your app launcher."
+		}
+	}
+	state := "Outdated"
+	if st.UpToDate {
+		state = "Installed"
+	}
+	if st.Path != "" {
+		return label, state + " at " + shortDir(st.Path)
+	}
+	return label, state
 }
 
 // textSetting is a field that saves when it is left or on Return.

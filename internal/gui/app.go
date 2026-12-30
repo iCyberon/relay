@@ -9,10 +9,15 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/icyberon/relay/internal/desktop"
 	"github.com/icyberon/relay/internal/store"
 )
 
+// Available reports whether this binary includes the native GUI.
+func Available() bool { return true }
+
 func Run(cfg Config) error {
+	detachStandaloneConsole()
 	app := newRelayApp(cfg)
 	if cfg.DemoMode {
 		go store.RunDemoTraffic(app.ctx, app.st, app.activeRoom)
@@ -83,6 +88,11 @@ func (a *relayApp) ready() {
 		Content:              ui.View(a.view),
 	})
 	a.mainWin.SetWindowButtonsTheme(mygo.ThemeDark)
+	if runtime.GOOS == "darwin" {
+		_ = mygo.App.Dock.SetIcon(desktop.AppIconPNG(512))
+	} else {
+		_ = a.mainWin.SetIcon(desktop.AppIconPNG(256))
+	}
 	a.mainWin.OnClose(func(e *mygo.CloseEvent) {
 		if !a.quitting && a.mode == "menubar" {
 			e.PreventDefault()

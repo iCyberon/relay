@@ -26,6 +26,21 @@ func isInteractiveTTY(r io.Reader, w io.Writer) bool {
 	return (inInfo.Mode()&os.ModeCharDevice) != 0 && (outInfo.Mode()&os.ModeCharDevice) != 0
 }
 
+func stripSystemLaunchArgs(args []string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		// macOS LaunchServices passes -psn_0_123456 when launching older/some .app bundles.
+		if strings.HasPrefix(a, "-psn_") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func isMacAppBundle(exePath string) bool {
 	return runtime.GOOS == "darwin" && strings.Contains(exePath, ".app/Contents/MacOS/")
 }
@@ -51,6 +66,9 @@ func resolveLaunchTarget(
 	if forceTUI {
 		return false, guiMode
 	}
+	if isMacAppBundle(exePath) {
+		return true, guiMode
+	}
 
 	switch store.NormalizeLaunchDefault(cfg.LaunchDefault) {
 	case "gui":
@@ -58,7 +76,7 @@ func resolveLaunchTarget(
 	case "tui":
 		return false, guiMode
 	default:
-		if isMacAppBundle(exePath) || !isInteractiveTTY(stdin, stdout) {
+		if !isInteractiveTTY(stdin, stdout) {
 			return true, guiMode
 		}
 		return false, guiMode

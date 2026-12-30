@@ -272,3 +272,32 @@ func TestMemoryBridgeCLIAndRoomEvent(t *testing.T) {
 		t.Fatalf("mem lint failed (%d): %s", code, errOut)
 	}
 }
+
+func TestDesktopCLICommands(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	code, out, errOut := run("desktop", "status", "--dir", dir, "--json")
+	if code != ExitOK || !strings.Contains(out, `"installed": false`) {
+		t.Fatalf("desktop status failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, errOut = run("desktop", "install", "--dir", dir, "--dry-run", "--json")
+	if code != ExitOK || !strings.Contains(out, `"dry_run": true`) {
+		t.Fatalf("desktop install dry-run failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, errOut = run("app", "status", "--dir", dir, "--json")
+	if code != ExitOK || !strings.Contains(out, `"installed": false`) {
+		t.Fatalf("app status alias failed (%d): %s %s", code, out, errOut)
+	}
+
+	code, out, errOut = run("install-app", "--dir", dir, "--dry-run", "--json")
+	if code != ExitOK || !strings.Contains(out, `"action": "dry-run"`) {
+		t.Fatalf("install-app alias dry-run failed (%d): %s %s", code, out, errOut)
+	}
+}

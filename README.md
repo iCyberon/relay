@@ -8,7 +8,7 @@ Daemonless multi-agent messaging hub, stdio MCP server, versioned `SKILL.md` man
 ```sh
 curl -fsSL https://raw.githubusercontent.com/icyberon/relay/main/scripts/install.sh | sh
 ```
-Environment overrides: `RELAY_REPO=owner/repo`, `RELAY_VERSION=v0.1.0`, `RELAY_INSTALL_DIR=~/.local/bin`, `RELAY_SKIP_SKILLS=1`.
+Environment overrides: `RELAY_REPO=owner/repo`, `RELAY_VERSION=v0.1.0`, `RELAY_INSTALL_DIR=~/.local/bin`, `RELAY_SKIP_SKILLS=1`, `RELAY_SKIP_DESKTOP=1`.
 
 ### Install via `go install`
 ```bash
@@ -94,6 +94,24 @@ relay --menubar --demo              # launch in menubar / system tray mode (alia
 relay --window                      # force full window mode
 relay --tui                         # force terminal TUI
 ```
+
+### Desktop App Launcher & Icon
+
+Install Relay into your OS launcher so you can open the GUI directly from Spotlight/Raycast/Finder, GNOME/KDE, or the Windows Start Menu:
+
+```bash
+relay desktop install               # create app bundle / desktop entry / Start Menu shortcut with icon
+relay desktop status                # check installed path, version, and whether it is up to date
+relay desktop uninstall             # remove the launcher and icon files
+```
+
+Aliases: `relay install-app`, `relay app install|status|uninstall`, `relay gui install|status|uninstall`.
+
+- **macOS**: installs `/Applications/Relay.app` (falls back to `~/Applications/Relay.app` if `/Applications` isn't writable, or pass `--user`) with `Relay.icns` and ad-hoc code signing.
+- **Linux**: installs `applications/relay.desktop` and `icons/hicolor/{128x128,256x256,512x512,scalable}/apps/relay.{png,svg}` under `$XDG_DATA_HOME` (`~/.local/share`).
+- **Windows**: installs `Relay.ico` under `%LOCALAPPDATA%\Relay` and a Start Menu shortcut (`Relay.lnk`) launching `relay.exe gui`; pass `--desktop-shortcut` to also add a Desktop shortcut.
+
+`scripts/install.sh` and `make install` run launcher setup automatically (set `RELAY_SKIP_DESKTOP=1` to opt out), and `relay update` refreshes an already-installed launcher (pass `--no-desktop` to skip). You can also manage it from **Settings → General**.
 
 ## Try the Dithered TUI Dashboard
 
